@@ -777,8 +777,10 @@ summary {
 @media(max-width:760px) { .task-row {grid-template-columns:45px minmax(0,1fr) 90px;} }
 
 .filename-options { display:flex; align-items:center; gap:16px; flex-wrap:wrap; margin-top:14px; min-height:26px; }
-.filename-options .filename-option { display:inline-flex; align-items:center; gap:7px; margin:0; line-height:20px; }
-.filename-options .filename-option input { margin:0; width:16px; height:16px; flex-shrink:0; }
+.filename-options .filename-option,
+.subtitle-options > .filename-option { display:inline-flex; align-items:center; gap:7px; margin:0; font-size:12px; line-height:20px; }
+.filename-options .filename-option input,
+.subtitle-options > .filename-option input { margin:0; width:16px; height:16px; flex-shrink:0; }
 .filename-example { color:var(--muted); font-size:12px; line-height:20px; margin:0; }
 .alert.success { align-items:center; min-height:46px; }
 .alert.success > span { line-height:20px; }
