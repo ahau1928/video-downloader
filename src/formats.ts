@@ -79,8 +79,9 @@ export function audioLanguageRank(f:Format):number {
   return 0;
 }
 export const audioDrc=(f:Format)=>f.format_id.includes('-drc')||/drc/i.test(f.format_note||'');
+const languageNames = new Intl.DisplayNames(['zh-CN'], {type: 'language'});
 export function languageLabel(language:string):string {
-  try{return new Intl.DisplayNames(['zh-CN'],{type:'language'}).of(language==='iw'?'he':language)||language}catch{return language}
+  try{return languageNames.of(language==='iw'?'he':language)||language}catch{return language}
 }
 export function audioIdentity(f:Format):string {
   const parts=f.language?[languageLabel(f.language)]:[];
@@ -90,9 +91,12 @@ export function audioIdentity(f:Format):string {
   return parts.join(' · ');
 }
 export function orderedVideos(formats: Format[]): Format[] {
+  // Every silent MP4 candidate uses the same non-VP9 audio preference.
+  const preferred = audioFor(formats);
+  const compatible = (v: Format) => Number(canMp4(v, hasAudio(v) ? v : preferred));
   return formats.filter(f => f.vcodec && f.vcodec !== 'none').sort((a,b) =>
     (b.height || 0) - (a.height || 0) ||
-    Number(canMp4(b, audioFor(formats,b))) - Number(canMp4(a, audioFor(formats,a))) ||
+    compatible(b) - compatible(a) ||
     (b.fps || 0) - (a.fps || 0) || rank(a) - rank(b) ||
     Number(b.ext === 'mp4') - Number(a.ext === 'mp4') || (b.tbr || 0) - (a.tbr || 0));
 }

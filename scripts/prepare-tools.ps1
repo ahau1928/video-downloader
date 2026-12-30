@@ -1,4 +1,4 @@
-param([switch]$Refresh,[string]$Proxy='http://127.0.0.1:7897')
+param([switch]$Refresh,[string]$Proxy='')
 $ErrorActionPreference='Stop'
 $project=Split-Path $PSScriptRoot -Parent
 $store=Join-Path $project 'src-tauri/resources/tool-store'
@@ -11,6 +11,11 @@ foreach($name in @('yt-dlp','ffmpeg','ffprobe','deno')){
     $entry=$manifest.$key
     if(!$entry){throw "Missing manifest: $key"}
     $source=Join-Path (Join-Path $store $entry.directory) "$name.exe"
+    if($name -eq 'yt-dlp'){
+        $runtime=Join-Path (Split-Path $source -Parent) '_internal'
+        if(!(Test-Path -LiteralPath $runtime -PathType Container)){throw 'Please refresh the tool cache with yt-dlp_win.zip'}
+        Copy-Item -LiteralPath $runtime -Destination $bin -Recurse -Force
+    }
     Copy-Item -LiteralPath $source -Destination (Join-Path $bin "$name.exe") -Force
     $versionArg=if($name -in @('ffmpeg','ffprobe')){'-version'}else{'--version'}
     $versionText=& (Join-Path $bin "$name.exe") $versionArg

@@ -1,6 +1,6 @@
-Video Downloader 0.2.0 - bundled independent command-line tools
+Video Downloader - bundled independent command-line tools
 
-yt-dlp 2026.08.19 (official Windows standalone executable)
+yt-dlp 2026.08.19 (official Windows x64 yt-dlp_win.zip including _internal)
 Source and release: https://github.com/yt-dlp/yt-dlp/releases/tag/2026.08.19
 Project license: https://github.com/yt-dlp/yt-dlp/blob/2026.08.19/LICENSE
 The standalone distribution contains third-party Python libraries; see upstream licensing notes.

@@ -1,6 +1,6 @@
 use crate::*;
 fn format(id:&str,vc:&str,ac:&str,height:u64)->FormatInfo{FormatInfo{language:None,language_preference:None,format_note:None,format_id:id.into(),ext:Some(if vc=="none"{"m4a"}else{"mp4"}.into()),vcodec:Some(vc.into()),acodec:Some(ac.into()),height:Some(height),fps:Some(30.),tbr:Some(1000.),filesize:None,filesize_approx:None,abr:Some(128.)}}
-fn metadata(formats:Vec<FormatInfo>)->ProbeResult{ProbeResult{id:"one".into(),title:"test".into(),webpage_url:"https://example.com/video".into(),extractor:"test".into(),thumbnail:None,duration_string:None,anonymous:false,best_height:None,best_vcodec:None,should_save_mkv:false,formats}}
+fn metadata(formats:Vec<FormatInfo>)->ProbeResult{ProbeResult{submitted_url:String::new(),id:"one".into(),title:"test".into(),webpage_url:"https://example.com/video".into(),extractor:"test".into(),thumbnail:None,duration_string:None,anonymous:false,quick:false,best_height:None,best_vcodec:None,should_save_mkv:false,formats}}
 #[test]fn combined_stream_is_video(){let m=metadata(vec![format("combined","avc1","mp4a",1080),format("audio","none","mp4a",0)]);let s=select_download_formats(&m,None,None,None,&SaveStrategy::Auto);assert!(!s.audio_only);assert!(!s.use_mkv);assert_eq!(s.format_selector,"combined");}
 #[test]fn separated_streams_are_merged(){let m=metadata(vec![format("video","avc1","none",1080),format("audio","none","mp4a",0)]);let s=select_download_formats(&m,None,None,None,&SaveStrategy::Auto);assert_eq!(s.format_selector,"video+audio");}
 #[test]fn vimeo_hls_unknown_audio_is_not_discarded(){
@@ -97,4 +97,98 @@ fn suffix_defaults_to_resolution_without_codecs() {
  let mut normal=format("140","none","mp4a",0);normal.language_preference=Some(-1.);
  let mut drc=normal.clone();drc.format_id="140-drc".into();drc.abr=Some(129.);
  let m=metadata(vec![hls,drc,normal]);assert_eq!(preferred_audio_for_video(&m,None).unwrap().format_id,"140");
+}
+
+#[test]
+fn a_short_link_can_reuse_its_preview_but_an_unrelated_link_cannot() {
+    let mut preview = metadata(Vec::new());
+    assert!(preview.matches_source(&preview.webpage_url));
+    preview.submitted_url = "https://youtu.be/example".to_string();
+    assert!(preview.matches_source("https://youtu.be/example"));
+    assert!(!preview.matches_source("https://youtu.be/another"));
+}
+
+#[test]
+fn youtube_quick_pass_is_limited_to_watch_links() {
+    for url in ["https://www.youtube.com/watch?v=one", "https://youtu.be/one", "https://m.youtube.com/shorts/one"] {
+        assert!(youtube_vod_link(url));
+    }
+    for url in ["https://www.youtube.com/live/one", "https://youtube.com.example.com/watch?v=one", "https://vimeo.com/one"] {
+        assert!(!youtube_vod_link(url));
+    }
+}
+
+#[test]
+fn youtube_quick_pass_requires_video_audio_and_vod() {
+    let mut info = serde_json::json!({"formats":[
+        {"vcodec":"av01","acodec":"none","height":2160}, {"vcodec":"none","acodec":"mp4a"}
+    ]});
+    assert!(complete_youtube_preview(&info));
+    info["live_status"] = "is_live".into();
+    assert!(!complete_youtube_preview(&info));
+    info["live_status"] = "not_live".into();
+    info["formats"][0]["height"] = 360.into();
+    assert!(complete_youtube_preview(&info));
+    let combined = serde_json::json!({"formats":[{"vcodec":"avc1","acodec":"mp4a"}]});
+    assert!(complete_youtube_preview(&combined));
+    info["formats"][0]["height"] = 2160.into();
+    info["formats"][1]["acodec"] = "none".into();
+    assert!(!complete_youtube_preview(&info));
+}
+
+#[test]
+fn reuse_is_bound_to_the_exact_video_route_and_formats() {
+    let mut m = metadata(vec![]);
+    let url = "https://example.com/test-cache";
+    m.submitted_url = url.to_owned();
+    let info = serde_json::json!({"id":"one","title":"测试 🎬","webpage_url":url,
+        "formats":[{"format_id":"401","url":"https://cdn.example.com/video?secret=1"},
+                   {"format_id":"140","url":"https://cdn.example.com/audio"}]});
+    let ctx = || reuse::context(url, None, &[]);
+    reuse::save(ctx(), &m, &info, 200);
+    let bytes = reuse::lookup(ctx(), &m, "401+140").unwrap();
+    assert!(bytes.is_ascii());
+    let replay: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(replay["title"], info["title"]);
+    assert!(replay.get("webpage_url").is_none());
+    assert_eq!(replay["formats"], info["formats"]);
+    assert!(!serde_json::to_string(&m).unwrap().contains("secret"));
+    assert!(reuse::lookup(ctx(), &m, "401+141").is_none());
+    assert!(reuse::lookup(reuse::context(url, Some("http://localhost:5555"), &[]), &m, "401").is_none());
+    assert!(reuse::lookup(reuse::context("https://example.com/other", None, &[]), &m, "401").is_none());
+    m.id = "other".into();
+    assert!(reuse::lookup(ctx(), &m, "401").is_none());
+    m.id = "one".into();
+    reuse::save(ctx(), &m, &info, 200);
+    reuse::invalidate(&bytes);
+    assert!(reuse::lookup(ctx(), &m, "401").is_some(), "old errors must not evict a newer parse");
+    let mut live = info;
+    live["is_live"] = true.into();
+    reuse::save(ctx(), &m, &live, 200);
+    assert!(reuse::lookup(ctx(), &m, "401").is_none());
+}
+
+#[test]
+fn reuse_checks_cookie_contents_and_skips_unversioned_browser_profiles() {
+    let url = "https://example.com/auth";
+    assert!(reuse::context(url, None, &["--cookies-from-browser".into(), "edge".into()]).is_none());
+    let p = std::env::temp_dir().join(queue::unique_id());
+    let args = ["--cookies".into(), p.clone().into_os_string()];
+    fs::write(&p, b"sample-a").unwrap();
+    let first = reuse::context(url, None, &args);
+    assert!(first.is_some() && first != reuse::context(url, None, &[]));
+    assert!(first == reuse::context(url, None, &args));
+    fs::write(&p, b"sample-b").unwrap();
+    assert!(first != reuse::context(url, None, &args));
+    fs::remove_file(p).unwrap();
+    assert!(reuse::context(url, None, &args).is_none());
+}
+
+#[test]
+fn refresh_only_for_download_source_errors() {
+    assert!(reuse::needs_refresh("ERROR: HTTP Error 403: Forbidden"));
+    assert!(reuse::needs_refresh("Requested format is not available"));
+    for msg in ["任务已取消", "no space left on device", "permission denied", "HTTP Error 429", "unable to open url HTTP Error 429", youtube::VERIFY] {
+        assert!(!reuse::needs_refresh(msg));
+    }
 }

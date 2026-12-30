@@ -4,6 +4,12 @@
 mod diagnostics;
 mod engine;
 mod audio_probe;
+mod network;
+mod clipboard;
+mod bili_season;
+mod preview;
+mod reuse;
+mod youtube;
 mod subtitles;
 mod transcode;
 mod browser_auth;
@@ -42,15 +48,22 @@ struct ToolStatus {
 struct EnvironmentReport {
     yt_dlp: ToolStatus,
     ffmpeg: ToolStatus,
-    recommended_proxy: String,
     deno: ToolStatus,
     ffprobe: ToolStatus,
 }
 
 #[derive(Debug, Deserialize)]
 struct ProbeRequest {
+    #[serde(default)]
+    preview_id: Option<u64>,
+    #[serde(default)]
+    full: bool,
+    #[serde(default)]
+    retry: bool,
+    #[serde(default)]
+    retry_revision: Option<u64>,
     url: String,
-    proxy: Option<String>,
+    network: network::ProxySettings,
     cookies_browser: Option<String>,
     cookies_file: Option<String>,
 }
@@ -80,6 +93,8 @@ struct FormatInfo {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 struct ProbeResult {
     #[serde(default)]
+    submitted_url: String,
+    #[serde(default)]
     id: String,
     title: String,
     webpage_url: String,
@@ -88,6 +103,8 @@ struct ProbeResult {
     duration_string: Option<String>,
     #[serde(default)]
     anonymous: bool,
+    #[serde(default)]
+    quick: bool,
     best_height: Option<u64>,
     best_vcodec: Option<String>,
     should_save_mkv: bool,
@@ -214,7 +231,6 @@ fn check_environment_blocking(app: AppHandle) -> EnvironmentReport {
         ffmpeg: tool_status(&app, "ffmpeg", "-version"),
         deno: tool_status(&app, "deno", "--version"),
         ffprobe: tool_status(&app, "ffprobe", "-version"),
-        recommended_proxy: "http://127.0.0.1:7897".to_string(),
     }
 }
 
@@ -328,37 +344,35 @@ fn open_path(path: String) -> Result<(), String> {
 
 #[tauri::command]
 async fn read_clipboard_text() -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let output = run_process(
-            Path::new("powershell.exe"),
-            "PowerShell",
-            vec![
-                OsString::from("-NoProfile"),
-                OsString::from("-Command"),
-                OsString::from("[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(); Get-Clipboard -Raw"),
-            ],
-        )?;
-        Ok(output.stdout.trim().to_string())
-    })
-    .await
-    .map_err(|error| format!("读取剪贴板线程失败：{error}"))?
+    tauri::async_runtime::spawn_blocking(clipboard::read_text)
+        .await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 async fn probe_video(app: AppHandle, request: ProbeRequest) -> Result<ProbeResult, String> {
+    validate_url(&request.url)?;
+    let flag = request.preview_id.map(preview::begin);
     tauri::async_runtime::spawn_blocking(move || {
-        let state=app.state::<queue::Queue>();
-        let _guard=state.tools.read().unwrap();
-        probe_metadata(
-            &app,
-            &request.url,
-            request.proxy.as_deref(),
-            request.cookies_browser.as_deref(),
-            request.cookies_file.as_deref(),
-        )
-    })
-    .await
-    .map_err(|error| format!("解析线程失败：{error}"))?
+        let proxy = request.network.resolve(&request.url)?;
+        let state = app.state::<queue::Queue>();
+        let _guard = state.tools.read().unwrap();
+        let permit = youtube::begin_checked(&app, youtube::is_link(&request.url), request.retry, request.retry_revision)?;
+        process::set_cancel(flag.clone());
+        let result = probe_metadata_core(
+            &app, &request.url, proxy.as_deref(), request.cookies_browser.as_deref(),
+            request.cookies_file.as_deref(), if request.full { ProbeMode::Full } else { ProbeMode::Quick },
+        );
+        let outcome = youtube::finish(&app, permit, &result);
+        process::set_cancel(None);
+        if let (Some(id), Some(flag)) = (request.preview_id, flag) {
+            outcome.notify(&app, &request.url, youtube::Origin::Preview(id), flag);
+        }
+        let (metadata, json) = result?;
+        if let Some(id) = request.preview_id {
+            preview::save(id, (metadata.clone(), json, proxy));
+        }
+        Ok(metadata)
+    }).await.map_err(|error| format!("解析线程失败：{error}"))?
 }
 
 fn download_video_blocking(app: AppHandle, request: DownloadRequest) -> Result<DownloadResult, String> { engine::download(app,request) }
@@ -394,34 +408,90 @@ fn tool_status(app: &AppHandle, tool_name: &str, version_arg: &str) -> ToolStatu
     }
 }
 
-fn probe_metadata(
+fn probe_metadata(app:&AppHandle,url:&str,proxy:Option<&str>,cookies_browser:Option<&str>,cookies_file:Option<&str>)->Result<ProbeResult,String>{
+    probe_metadata_core(app,url,proxy,cookies_browser,cookies_file,ProbeMode::WithDetails).map(|(metadata,_)|metadata)
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProbeMode { Quick, Full, WithDetails }
+
+fn youtube_vod_link(url: &str) -> bool {
+    let Ok(url) = tauri::Url::parse(url) else { return false };
+    match url.host_str() {
+        Some("youtu.be") => url.path().len() > 1,
+        Some("youtube.com" | "www.youtube.com" | "m.youtube.com") =>
+            url.path() == "/watch" || url.path().starts_with("/shorts/"),
+        _ => false,
+    }
+}
+
+// A lower-resolution upload or a combined stream is still usable. Fetching a
+// second webpage just to check quality can discard a successful first result.
+fn complete_youtube_preview(info: &Value) -> bool {
+    if info["is_live"] == true || !matches!(info["live_status"].as_str(), None | Some("not_live" | "was_live")) {
+        return false;
+    }
+    let Some(formats) = info["formats"].as_array() else { return false };
+    let codec = |f: &Value, k: &str| f[k].as_str().is_some_and(|s| !s.is_empty() && s != "none");
+    formats.iter().any(|f| codec(f, "vcodec")) && formats.iter().any(|f| codec(f, "acodec"))
+}
+
+fn probe_metadata_core(
     app: &AppHandle,
     url: &str,
     proxy: Option<&str>,
     cookies_browser: Option<&str>,
     cookies_file: Option<&str>,
-) -> Result<ProbeResult, String> {
+    mode: ProbeMode,
+) -> Result<(ProbeResult, Value), String> {
     validate_url(url)?;
+    let details = mode == ProbeMode::WithDetails;
+    let mut quick = mode == ProbeMode::Quick && youtube_vod_link(url);
     let mut args = vec![
-        OsString::from("-J"),
+        // Exclude subtitles, comments and other unneeded payloads from the preview.
+        OsString::from("--print"),
+        OsString::from("%(.{id,title,webpage_url,extractor_key,extractor,thumbnail,duration,duration_string,formats,http_headers,is_live,live_status})j"),
+        OsString::from("--simulate"),
         OsString::from("--no-playlist"),
         OsString::from("--format"),
         OsString::from("bestvideo*+bestaudio/best"),
     ];
-    if let Some(proxy) = clean_proxy(proxy) {
-        args.push(OsString::from("--proxy"));
-        args.push(OsString::from(proxy));
-    }
-    if clean_proxy(proxy).is_none(){args.extend(["--proxy".into(),"".into()]);}
+    args.extend(["--proxy".into(), clean_proxy(proxy).unwrap_or_default().into()]);
     let _cookie_lease=push_cookies_args(app, &mut args, url, cookies_browser, cookies_file)?;
+    let mut context = reuse::context(url, proxy, &args);
     args.push(OsString::from("--"));
     args.push(OsString::from(url));
 
     let yt_dlp = resolve_tool(app, "yt-dlp");
     let mut anonymous = false;
-    let output = match run_process(&yt_dlp, "yt-dlp", yt_args(app,args.clone())) {
+    let run = |args| run_process(&yt_dlp, "yt-dlp", yt_args(app, args));
+    let parse = |out: &ProcessOutput| serde_json::from_str::<Value>(&out.stdout)
+        .map_err(|error| format!("yt-dlp 返回的数据无法解析：{error}"));
+    let mut fast_info = None;
+    let result = if quick {
+        let mut fast = vec!["--extractor-args".into(), "youtube:skip=hls,translated_subs".into()];
+        fast.extend(args.iter().cloned());
+        match run(fast) {
+            Ok(out) => {
+                let info = parse(&out)?;
+                if complete_youtube_preview(&info) {
+                    fast_info = Some(info);
+                    Ok(out)
+                } else {
+                    quick = false;
+                    run(args.clone())
+                }
+            }
+            Err(e) if youtube::reason(&e).is_none() &&
+                (e.contains("Requested format is not available") || e.contains("No video formats")) => {
+                quick = false;
+                run(args.clone())
+            }
+            Err(e) => Err(e),
+        }
+    } else { run(args.clone()) };
+    let output = match result {
         Ok(output) => output,
-        Err(first) if is_bilibili(url) && bili_retryable(&first) && !process::cancelled() => {
+        Err(first) if is_bilibili(url) && args.iter().any(|a|a=="--cookies" || a=="--cookies-from-browser") && bili_retryable(&first) && !process::cancelled() => {
             // Retry public access once without stale login cookies. Never loop on site blocks.
             let mut guest = Vec::new();
             let mut skip = false;
@@ -429,12 +499,12 @@ fn probe_metadata(
             thread::sleep(std::time::Duration::from_millis(350));
             if process::cancelled() {return Err("任务已取消".into())}
             anonymous = true;
+            context = reuse::context(url, proxy, &guest);
             run_process(&yt_dlp, "yt-dlp", yt_args(app,guest)).map_err(|e|bili_error(&e))?
         },
         Err(e) => return Err(if is_bilibili(url) {bili_error(&e)} else {e}),
     };
-    let json: Value = serde_json::from_str(&output.stdout)
-        .map_err(|error| format!("yt-dlp 返回的数据无法解析：{error}"))?;
+    let json = match fast_info { Some(info) => info, None => parse(&output)? };
 
     let extractor = json
         .get("extractor_key")
@@ -460,7 +530,8 @@ fn probe_metadata(
         .get("thumbnail")
         .and_then(Value::as_str)
         .map(normalize_thumbnail_url)
-        .map(|url| fetch_thumbnail_data_url(&url, &webpage_url).unwrap_or(url));
+        .filter(|url|validate_url(url).is_ok())
+        .map(|url| if details {fetch_thumbnail_data_url_proxy(&url, &webpage_url,proxy).unwrap_or(url)}else{url});
 
     let mut formats = json
         .get("formats")
@@ -468,7 +539,7 @@ fn probe_metadata(
         .map(|items| items.iter().filter_map(parse_format).collect::<Vec<_>>())
         .unwrap_or_default();
 
-    if extractor.to_ascii_lowercase().contains("vimeo") { audio_probe::enrich(app, &json, &mut formats, proxy); }
+    if details && extractor.to_ascii_lowercase().contains("vimeo") { audio_probe::enrich(app, &json, &mut formats, proxy); }
 
     for format in &mut formats {
         if format.filesize.is_none() && format.filesize_approx.is_none() {
@@ -509,7 +580,9 @@ fn probe_metadata(
     let should_save_mkv =
         is_youtube && (codec_lower.starts_with("vp8") || codec_lower.starts_with("vp9"));
 
-    Ok(ProbeResult {
+    let metadata = ProbeResult {
+        quick,
+        submitted_url: url.to_string(),
         id: json.get("id").and_then(Value::as_str).unwrap_or_default().to_string(),
         title,
         webpage_url,
@@ -521,7 +594,11 @@ fn probe_metadata(
         best_vcodec,
         should_save_mkv,
         formats,
-    })
+    };
+    if !process::cancelled() {
+        reuse::save(context, &metadata, &json, output.stdout.len());
+    }
+    Ok((metadata, json))
 }
 
 fn is_bilibili(url: &str) -> bool {
@@ -769,53 +846,37 @@ fn normalize_thumbnail_url(url: &str) -> String {
     let trimmed = url.trim();
     if let Some(path) = trimmed.strip_prefix("//") {
         format!("https://{path}")
-    } else if let Some(path) = trimmed.strip_prefix("http://") {
-        format!("https://{path}")
     } else {
         trimmed.to_string()
     }
 }
 
-fn fetch_thumbnail_data_url(url: &str, referer: &str) -> Option<String> {
-    if url.starts_with("data:") {
-        return Some(url.to_string());
-    }
-
-    let mut args = vec![
-        OsString::from("-L"),
-        OsString::from("-sS"),
-        OsString::from("--max-time"),
-        OsString::from("10"),
-        OsString::from("-A"),
-        OsString::from("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"),
+fn thumbnail_bytes(url: &str, referer: &str, proxy: Option<&str>, bili_cover: bool) -> Option<Vec<u8>> {
+    let file = std::env::temp_dir().join(format!("video-thumbnail-{}.img",queue::unique_id()));
+    let limit = if bili_cover { 2 * 1024 * 1024 } else { 8 * 1024 * 1024 };
+    let mut args: Vec<OsString> = vec![
+        "--disable".into(), "--globoff".into(), "--proto".into(),
+        (if bili_cover { "=https" } else { "=http,https" }).into(),
+        "-fsS".into(), "--connect-timeout".into(), "3".into(),
+        "--max-time".into(), "5".into(), "--max-filesize".into(), limit.to_string().into(),
+        "--proxy".into(), clean_proxy(proxy).unwrap_or_default().into(),
+        "-A".into(), "Mozilla/5.0".into(), "-o".into(), file.as_os_str().into(),
     ];
-
-    if !referer.trim().is_empty() {
-        args.push(OsString::from("-e"));
-        args.push(OsString::from(referer));
-    }
-
-    args.push(OsString::from("--"));
-    args.push(OsString::from(url));
-    let bytes = run_curl_bytes(args).ok()?;
-    if bytes.is_empty() || bytes.len() > 8 * 1024 * 1024 {
-        return None;
-    }
-    let mime = image_mime_from_bytes(&bytes).or_else(|| image_mime_from_url(url))?;
-    Some(format!("data:{mime};base64,{}", base64_encode(&bytes)))
+    // The Bilibili image command must remain on its validated CDN host.
+    if !bili_cover { args.push("-L".into()); }
+    if !referer.trim().is_empty() { args.extend(["-e".into(), referer.into()]); }
+    args.extend(["--".into(),url.into()]);
+    let result = process::run(Path::new("curl.exe"),args,std::time::Duration::from_secs(6),|_|{});
+    let bytes = if result.is_ok() { fs::read(&file).ok() } else { None };
+    let _ = fs::remove_file(&file);
+    bytes.filter(|b| !b.is_empty() && b.len() <= limit)
 }
 
-fn run_curl_bytes(args: Vec<OsString>) -> Result<Vec<u8>, String> {
-    let output = hidden_command(Path::new("curl.exe"))
-        .args(["--connect-timeout","15","--max-time","30"])
-        .args(args)
-        .output()
-        .map_err(|error| format!("无法启动 curl：{error}"))?;
-    if output.status.success() {
-        Ok(output.stdout)
-    } else {
-        Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
-    }
+fn fetch_thumbnail_data_url_proxy(url:&str, referer:&str, proxy:Option<&str>) -> Option<String> {
+    if url.starts_with("data:") { return Some(url.into()); }
+    let bytes = thumbnail_bytes(url, referer, proxy, false)?;
+    let mime = image_mime_from_bytes(&bytes).or_else(||image_mime_from_url(url))?;
+    Some(format!("data:{mime};base64,{}", base64_encode(&bytes)))
 }
 
 fn image_mime_from_bytes(bytes: &[u8]) -> Option<&'static str> {
@@ -871,7 +932,7 @@ fn base64_encode(bytes: &[u8]) -> String {
 }
 
 fn start_bilibili_qr_login_blocking(app: &AppHandle) -> Result<BilibiliQrStart, String> {
-    let output = run_curl(vec![
+    let output = run_curl(app, vec![
         OsString::from("-sS"),
         OsString::from("https://passport.bilibili.com/x/passport-login/web/qrcode/generate?source=main-fe-header"),
     ])?;
@@ -905,7 +966,7 @@ fn poll_bilibili_qr_login_blocking(app: &AppHandle, qrcode_key: &str) -> Result<
         "https://passport.bilibili.com/x/passport-login/web/qrcode/poll?qrcode_key={}&source=main-fe-header",
         qrcode_key.trim()
     );
-    let raw = run_curl(vec![OsString::from("-sS"), OsString::from("-i"), OsString::from(api)])?;
+    let raw = run_curl(app, vec![OsString::from("-sS"), OsString::from("-i"), OsString::from(api)])?;
     let (headers, body) = split_http_response(&raw);
     let json: Value = serde_json::from_str(body.trim())
         .map_err(|error| format!("Bilibili 扫码状态解析失败：{error}"))?;
@@ -961,8 +1022,10 @@ fn poll_bilibili_qr_login_blocking(app: &AppHandle, qrcode_key: &str) -> Result<
     }
 }
 
-fn run_curl(args: Vec<OsString>) -> Result<String, String> {
+fn run_curl(app: &AppHandle, args: Vec<OsString>) -> Result<String, String> {
+    let proxy = network::current_route(app, "https://passport.bilibili.com/")?;
     let output = hidden_command(Path::new("curl.exe"))
+        .args(["--max-time","15","--proxy",proxy.as_deref().unwrap_or("")])
         .args(args)
         .output()
         .map_err(|error| format!("无法启动 curl：{error}"))?;
@@ -1214,17 +1277,18 @@ fn main() {
     if browser_auth::native_entry(){return}
     tauri::Builder::default()
         .setup(|app| {
+            #[cfg(debug_assertions)] if diagnostics::preview_test(app.handle()){return Ok(())}
             #[cfg(debug_assertions)] if diagnostics::subtitle_test(app.handle()){return Ok(())}
             #[cfg(debug_assertions)] if diagnostics::vimeo_download(app.handle()){return Ok(())}
             #[cfg(debug_assertions)] if diagnostics::vimeo_probe(app.handle()){return Ok(())}
             queue::init(app.handle());
             #[cfg(debug_assertions)] if diagnostics::start(app.handle()){return Ok(())}
             browser_auth::start(app.handle()); updater::start_auto(app.handle()); Ok(()) })
-        .on_window_event(|window,event| {if let tauri::WindowEvent::CloseRequested{api,..}=event {let q=window.state::<queue::Queue>();if !q.running.lock().unwrap().is_empty(){api.prevent_close();q.closing.store(true,std::sync::atomic::Ordering::Relaxed);q.data.lock().unwrap().paused=true;for flag in q.running.lock().unwrap().values(){flag.store(true,std::sync::atomic::Ordering::Relaxed);}let app=window.app_handle().clone();let _=window.hide();thread::spawn(move||{for _ in 0..100 {if app.state::<queue::Queue>().running.lock().unwrap().is_empty(){break}thread::sleep(std::time::Duration::from_millis(100));}app.exit(0);});}}})
+        .on_window_event(|window,event| {if let tauri::WindowEvent::CloseRequested{api,..}=event {browser_auth::verification::stop();let q=window.state::<queue::Queue>();if !q.running.lock().unwrap().is_empty(){api.prevent_close();q.closing.store(true,std::sync::atomic::Ordering::Relaxed);q.data.lock().unwrap().paused=true;for flag in q.running.lock().unwrap().values(){flag.store(true,std::sync::atomic::Ordering::Relaxed);}let app=window.app_handle().clone();let _=window.hide();thread::spawn(move||{for _ in 0..100 {if app.state::<queue::Queue>().running.lock().unwrap().is_empty(){break}thread::sleep(std::time::Duration::from_millis(100));}app.exit(0);});}}})
         .invoke_handler(tauri::generate_handler![
             browser_auth::connect_browser, browser_auth::authorization_status, browser_auth::clear_authorization, browser_auth::import_authorization, browser_auth::extension_folder,
             transcode::inspect_transcode, transcode::inspect_media,
-            check_environment,
+            check_environment, network::system_proxy_status,
             get_default_download_dir,
             select_download_dir,
             select_video_files,
@@ -1232,9 +1296,11 @@ fn main() {
             clear_bilibili_login,
             start_bilibili_qr_login,
             poll_bilibili_qr_login,
+            bili_season::bili_season_page, bili_season::bili_thumbnail,
             open_path,
             read_clipboard_text,
-            probe_video,
+            probe_video, preview::cancel_preview, preview::preview_details,
+            youtube::youtube_status, youtube::open_youtube, browser_auth::verification::cancel_youtube_sync, queue::retry_youtube_queue,
             queue::clear_tasks,
             queue::queue_snapshot, queue::save_settings, queue::add_tasks, queue::task_action, updater::manage_tools, import_links
         ])

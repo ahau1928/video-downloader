@@ -17,6 +17,9 @@ export interface Metadata {
   id: string;
   title: string;
   webpage_url: string;
+  submitted_url?: string;
+  anonymous?: boolean;
+  quick?: boolean;
   extractor: string;
   thumbnail: string | null;
   duration_string: string | null;
@@ -30,7 +33,7 @@ export interface Settings {
   transcode: import('./transcode').TranscodeOptions;
   output_dir: string;
   proxy: string;
-  use_proxy: boolean;
+  proxy_mode: "system" | "manual" | "direct";
   cookies_browser: string;
   quality_height: number | null;
   output_mode: string;
@@ -38,6 +41,8 @@ export interface Settings {
   keep_source: boolean;
   concurrency: number;
   auto_update: boolean;
+  auto_open_youtube: boolean;
+  download_after_verification: boolean;
   batch_output_dir: string;
   filename_suffix: boolean;
   filename_codecs: boolean;
@@ -51,6 +56,7 @@ export interface Output {
   log: string;
 }
 export interface Task {
+  season?: { name: string; position: number; total: number; cover: string | null } | null;
   subtitle_pending?: boolean;
   id: string;
   kind: string;

@@ -50,5 +50,31 @@ onBeforeUnmount(()=>{disposed=true;generation++;clearTimeout(timer)});defineExpo
 <header class="section-heading"><strong>输出设置</strong><span>同名自动编号，避免覆盖</span></header><div class="transcode-grid"><label>封装格式<select v-model="o.container"><option value="mp4">MP4</option><option value="mkv">MKV</option><option value="mov">MOV</option></select></label><label>文件名后缀<select v-model="o.suffix_mode"><option value="auto">根据编码与压制方式自动生成</option><option value="custom">手动输入</option><option value="none">不添加</option></select></label><label v-if="o.suffix_mode==='custom'">自定义后缀<input v-model="o.suffix" placeholder="例如：剪辑版"></label><label>输出目录<select v-model="customDir"><option :value="false">保存在原文件旁边</option><option :value="true">保存到指定目录</option></select></label></div><button v-if="customDir" class="button quiet path" @click="chooseDirectory(true).catch(showError)">{{settings.batch_output_dir||'选择目录'}}</button>
 <footer class="transcode-actions"><label class="check"><input type="checkbox" v-model="settings.keep_source">保留源文件</label><button class="button quiet" @click="saveSettings().catch(showError)">保存为默认设置</button><button class="button primary push-right" :disabled="!ready" @click="start"><LoaderCircle v-if="preparing||busy" :size="16" class="spin"/>{{preparing?'正在检测输出设置':`开始转码${files.length?`（${files.length}）`:''}`}}</button></footer><div class="output-plan">{{summary}}</div></section>
 </template>
-<style scoped>.transcode-input{border:1px dashed #cfc8ee;border-radius:10px;margin-bottom:18px;overflow:hidden}.transcode-input .drop-zone{border:0;margin:0}.input-toolbar{display:flex;align-items:center;justify-content:space-between;padding:12px 16px;border-bottom:1px solid #e8e5f2}.source-list{max-height:300px;overflow:auto}.source-list article{display:flex;align-items:flex-start;gap:16px;padding:12px 16px;border-bottom:1px solid #eeeaf6}.source-copy{min-width:0;flex:1}.source-copy strong{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.source-copy p{margin:4px 0;font-size:12px;overflow-wrap:anywhere}.output-name{color:#6554bf}.plan-warning{color:#93671b}.input-hint{padding:0 16px}.section-heading{display:flex;justify-content:space-between;gap:12px;margin:6px 0 14px}.section-heading:not(:first-child){border-top:1px solid #e6e7ee;padding-top:20px;margin-top:20px}.section-heading span{font-size:12px;color:#8390a5}.transcode-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}.transcode-grid label,.resolution-row>label:not(.check){display:flex;flex-direction:column;gap:7px;color:#68758c;font-size:12px}.transcode-grid select,.transcode-grid input{width:100%;min-width:0}.transcode-grid .inline select{width:75px}.transcode-grid small{color:#9099ac;line-height:1.5}.resolution-row{display:flex;gap:14px;align-items:center;margin-top:16px;flex-wrap:wrap}.resolution-row input[type=number]{width:120px}.transcode-actions{display:flex;align-items:center;gap:15px;margin:20px 0 14px}.check{display:inline-flex;align-items:center;gap:8px}.check input{margin:0;flex-shrink:0}@media(max-width:1000px){.transcode-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.section-heading span{max-width:55%;text-align:right}}
+<style scoped>
+.transcode-input{border:1px dashed #b6c8f3;margin-bottom:18px;overflow:hidden}
+.transcode-input .drop-zone{border:0;margin:0}
+.input-toolbar{display:flex;align-items:center;justify-content:space-between;padding:12px 16px;border-bottom:1px solid var(--line)}
+.source-list{max-height:300px;overflow:auto}
+.source-list article{display:flex;align-items:flex-start;gap:16px;padding:12px 16px;border-bottom:1px solid var(--line)}
+.source-copy{min-width:0;flex:1}
+.source-copy strong{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.source-copy p{margin:4px 0;font-size:12px;overflow-wrap:anywhere}
+.output-name{color:var(--accent)}
+.plan-warning{color:#93671b}
+.input-hint{padding:0 16px 12px}
+.section-heading{display:flex;justify-content:space-between;gap:12px;margin:6px 0 14px}
+.section-heading:not(:first-child){border-top:1px solid var(--line);padding-top:20px;margin-top:20px}
+.section-heading span{font-size:12px;color:var(--muted)}
+.transcode-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}
+.transcode-grid label,.resolution-row>label:not(.check){display:flex;flex-direction:column;gap:7px;color:#535f78;font-size:13px}
+.transcode-grid select,.transcode-grid input{width:100%;min-width:0;color:#28354e}
+.transcode-grid .inline select{width:75px}
+.transcode-grid small{color:var(--muted);line-height:1.5;font-size:12px}
+.resolution-row{display:flex;gap:14px;align-items:center;margin-top:16px;flex-wrap:wrap}
+.resolution-row input[type=number]{width:120px}
+.transcode-actions{display:flex;align-items:center;gap:15px;margin:20px 0 14px}
+.check{display:inline-flex;align-items:center;gap:8px}
+.check input{margin:0;flex-shrink:0}
+@media(max-width:1000px){.transcode-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.section-heading span{max-width:55%;text-align:right}}
+@media(max-width:600px){.transcode-grid{grid-template-columns:1fr}}
 </style>

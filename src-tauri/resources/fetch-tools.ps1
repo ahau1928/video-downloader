@@ -1,4 +1,4 @@
-param([Parameter(Mandatory=$true)][string]$Destination, [ValidateSet('all','yt-dlp','ffmpeg','deno')][string]$Only='all', [string]$Proxy='', [switch]$CheckOnly)
+param([Parameter(Mandatory=$true)][string]$Destination, [ValidateSet('all','yt-dlp','ffmpeg','deno')][string]$Only='all', [string]$Proxy='', [switch]$Direct, [switch]$CheckOnly, [switch]$PrepareOnly)
 $ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
@@ -6,7 +6,7 @@ $root=[IO.Path]::GetFullPath($Destination)
 New-Item -ItemType Directory -Force -Path $root | Out-Null
 function Request([string]$url, [string]$out='') {
     $arguments=@('-f','-sS','-L','--retry','3','--retry-all-errors','--connect-timeout','20','--max-time','600','--proto','=https','-A','VideoDownloader/0.2.0')
-    if($Proxy){$arguments+=@('--proxy',$Proxy)}
+    if($Direct){$arguments+=@('--noproxy','*')}elseif($Proxy){$arguments+=@('--proxy',$Proxy)}
     if($out){$arguments+=@('-o',$out)}
     $response=& curl.exe @arguments $url
     if($LASTEXITCODE -ne 0){throw "Download failed: $url"}
@@ -49,7 +49,7 @@ foreach($tool in @('yt-dlp','ffmpeg','deno')){
         $repo=if($tool -eq 'deno'){'denoland/deno'}else{'yt-dlp/yt-dlp'}
         $release=GetRelease $repo
         $version=$release.tag_name
-        $name=if($tool -eq 'deno'){'deno-x86_64-pc-windows-msvc.zip'}else{'yt-dlp.exe'}
+        $name=if($tool -eq 'deno'){'deno-x86_64-pc-windows-msvc.zip'}else{'yt-dlp_win.zip'}
         $asset=Asset $release $name
         $url=$asset.browser_download_url
         $expected=Digest $asset
@@ -60,13 +60,16 @@ foreach($tool in @('yt-dlp','ffmpeg','deno')){
         $safeVersion=$version -replace '[^a-zA-Z0-9._-]','_'
         $dirName="$tool-$safeVersion-$([guid]::NewGuid().ToString('N').Substring(0,8))"
         $stage=Join-Path $root $dirName
-        $cached=Get-ChildItem -LiteralPath $root -Directory | Where-Object {$_.Name.StartsWith("$tool-$safeVersion-")} | Where-Object { $archive=Join-Path $_.FullName $(if($tool -eq 'yt-dlp'){'yt-dlp.exe'}else{'package.zip'}); (Test-Path -LiteralPath $archive) -and (Hash $archive) -eq $expected.ToLowerInvariant() } | Select-Object -First 1
-        if($cached){$stage=$cached.FullName;$dirName=$cached.Name}
+        $cached=Get-ChildItem -LiteralPath $root -Directory | Where-Object {$_.Name.StartsWith("$tool-$safeVersion-")} | Where-Object { $archive=Join-Path $_.FullName 'package.zip'; (Test-Path -LiteralPath $archive) -and (Hash $archive) -eq $expected.ToLowerInvariant() } | Select-Object -First 1
+        # Never unpack over an active/rollback copy. Only reuse the verified archive.
         New-Item -ItemType Directory -Force -Path $stage | Out-Null
-        $download=Join-Path $stage $(if($tool -eq 'yt-dlp'){'yt-dlp.exe'}else{'package.zip'})
-        if(!$cached){Request $url $download}
+        $download=Join-Path $stage 'package.zip'
+        if($cached){Copy-Item -LiteralPath (Join-Path $cached.FullName 'package.zip') -Destination $download}else{Request $url $download}
         CheckHash $download $expected
-        if($tool -ne 'yt-dlp'){
+        if($tool -eq 'yt-dlp'){
+            Expand-Archive -LiteralPath $download -DestinationPath $stage -Force
+            if(!(Test-Path -LiteralPath (Join-Path $stage '_internal') -PathType Container)){throw 'Missing yt-dlp runtime'}
+        }else{
             Expand-Archive -LiteralPath $download -DestinationPath (Join-Path $stage 'unpacked') -Force
             $names=if($tool -eq 'ffmpeg'){@('ffmpeg.exe','ffprobe.exe')}else{@('deno.exe')}
             foreach($exe in $names){
@@ -91,6 +94,7 @@ if(!$CheckOnly -and ($results | Where-Object updated)){
     $json=$active | ConvertTo-Json -Depth 8
     $temp=Join-Path $root 'active.next.json'
     [IO.File]::WriteAllText($temp,$json,(New-Object Text.UTF8Encoding($false)))
-    if(Test-Path -LiteralPath $activeFile){[IO.File]::Replace($temp,$activeFile,(Join-Path $root 'previous.json'),$true)}else{[IO.File]::Move($temp,$activeFile)}
+    if($PrepareOnly){Move-Item -LiteralPath $temp -Destination (Join-Path $root 'pending.json') -Force}
+    elseif(Test-Path -LiteralPath $activeFile){[IO.File]::Replace($temp,$activeFile,(Join-Path $root 'previous.json'),$true)}else{[IO.File]::Move($temp,$activeFile)}
 }
 ConvertTo-Json -InputObject @($results) -Depth 8 -Compress

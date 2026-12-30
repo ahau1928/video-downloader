@@ -1,7 +1,8 @@
-import { reactive, ref } from "vue";
+import { computed, reactive, ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { Metadata, Settings, Snapshot, Task } from "./types";
+import { isYouTubeLink } from './links';
 import {defaultTranscode} from './transcode';
 export const desktop = Boolean(
   (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__,
@@ -10,8 +11,8 @@ export const settings = reactive<Settings>({
   subtitles: {enabled:false,language:'bilingual',source:'prefer'},
   transcode: {...defaultTranscode},
   output_dir: "",
-  proxy: "http://127.0.0.1:7897",
-  use_proxy: true,
+  proxy: "",
+  proxy_mode: "system",
   cookies_browser: "",
   quality_height: null,
   output_mode: "original",
@@ -19,6 +20,8 @@ export const settings = reactive<Settings>({
   keep_source: true,
   concurrency: 2,
   auto_update: true,
+  auto_open_youtube: true,
+  download_after_verification: true,
   batch_output_dir: "",
   filename_suffix: false,
   filename_codecs: false,
@@ -37,7 +40,7 @@ export function notify(text: string, page = activePage.value) {
   clearTimeout(messageTimer);
   messagePage.value = page;
   message.value = text;
-  messageTimer = setTimeout(() => { message.value = ''; }, 4500);
+  messageTimer = setTimeout(() => { message.value = ''; }, 2600);
 }
 export const error = ref("");
 export const toolsMessage = ref("");
@@ -51,23 +54,117 @@ export async function command<T>(
 export function showError(e: unknown) {
   error.value = String(e);
 }
+export const ready = ref(!desktop);
+export const settingsTab = ref('general');
+export function openSettings(tab: string) {
+  settingsTab.value = tab;
+  activePage.value = 'settings';
+}
+
+type SystemRoute = { http: string | null; https: string | null; pac: boolean };
+export const systemRoute = ref<SystemRoute>();
+export const routeError = ref('');
+export const readingRoute = ref(false);
+export const authRevision = ref(0);
+export const grantRevision = reactive({ youtube: 0, vimeo: 0 });
+type YouTubeStatus = { reason: 'verify' | 'rate' | null; retrying: boolean; revision: number };
+export const youtube = ref<YouTubeStatus>({ reason: null, retrying: false, revision: 0 });
+export const youtubeGrantChanged = ref(false);
+export const verificationReady = ref('');
+type VerificationNeeded = {
+  revision: number;
+  url: string;
+  preview_id: number | null;
+  task_id: string | null;
+};
+export const verificationNeeded = ref<VerificationNeeded>();
+function updateYouTube(status: YouTubeStatus) {
+  if (!status || status.revision <= youtube.value.revision) return;
+  youtube.value = status;
+  youtubeGrantChanged.value = false;
+}
+export async function syncYouTube() {
+  updateYouTube(await command<YouTubeStatus>('youtube_status'));
+}
+export function heldByYouTube(task: Task) {
+  return !!youtube.value.reason && task.kind === 'download' && task.status === 'queued' &&
+    (!task.downloaded || task.subtitle_pending || task.settings.subtitles.enabled) && isYouTubeLink(task.source);
+}
+export const proxySettings = computed(() => ({
+  proxy_mode: settings.proxy_mode,
+  proxy: settings.proxy_mode === 'manual' ? settings.proxy.trim() : '',
+}));
+export const routeLabel = computed(() => {
+  if (settings.proxy_mode === 'direct') return '直连';
+  if (settings.proxy_mode === 'manual') return '手动代理';
+  if (routeError.value) return '系统代理读取失败';
+  const info = systemRoute.value;
+  if (!info) return '跟随系统';
+  if (info.pac) return '系统代理 · PAC';
+  if (!info.https && !info.http) return '系统直连';
+  return '系统代理';
+});
+export const routeDescription = computed(() => {
+  if (settings.proxy_mode === 'manual') return settings.proxy;
+  if (settings.proxy_mode === 'direct') return '不使用代理';
+  const info = systemRoute.value;
+  if (routeError.value) return routeError.value;
+  if (!info) return desktop ? '正在读取 Windows 网络设置…' : '桌面版会读取 Windows 代理设置';
+  if (info.pac) return '已设置自动代理脚本，按网址选择线路';
+  if (!info.http && !info.https) return 'Windows 未设置代理，将直接连接';
+  if (info.http === info.https) return info.https!;
+  return `HTTPS  ${info.https || '直连'}　HTTP  ${info.http || '直连'}`;
+});
+export async function refreshRoute() {
+  if (!desktop || readingRoute.value) return;
+  readingRoute.value = true;
+  try {
+    systemRoute.value = await command<SystemRoute>('system_proxy_status');
+    routeError.value = '';
+  } catch (e) {
+    routeError.value = String(e);
+    systemRoute.value = undefined;
+  } finally {
+    readingRoute.value = false;
+  }
+}
+
+type Progress = Pick<Task, 'id' | 'percent' | 'stage' | 'speed' | 'eta'>;
+const byId = computed(() => new Map(snapshot.tasks.map(t => [t.id, t])));
 export async function initialize() {
   if (!desktop) return () => {};
-  const cleanup = await listen<Snapshot>("queue-changed", (event) => {
-    Object.assign(snapshot, event.payload);
-  });
-  const tools = await listen<string>("tools-status", (event) => {
-    toolsMessage.value = event.payload;
-  });
-  const browserErrors = await listen<string>('browser-auth-error', event => showError(event.payload));
-  const state = await command<Snapshot>("queue_snapshot");
-  Object.assign(snapshot, state);
-  Object.assign(settings, state.settings);
-  return () => {
+  void refreshRoute();
+  const listeners = await Promise.all([
+    listen<Snapshot>('queue-changed', e => Object.assign(snapshot, e.payload)),
+    listen<Progress>('task-progress', ({ payload }) => {
+      const task = byId.value.get(payload.id);
+      if (task?.status === 'running') Object.assign(task, payload);
+    }),
+    listen<string>('tools-status', e => { toolsMessage.value = e.payload; }),
+    listen<YouTubeStatus>('youtube-status', e => updateYouTube(e.payload)),
+    listen<VerificationNeeded>('youtube-verification-needed', ({payload}) => {
+      if (payload.revision >= youtube.value.revision) verificationNeeded.value = payload;
+    }),
+    listen<string>('youtube-sync-ready', e => { verificationReady.value = e.payload; }),
+    listen<'youtube' | 'vimeo'>('browser-auth-changed', ({payload: site}) => {
+      if (site !== 'youtube' && site !== 'vimeo') return;
+      grantRevision[site]++;
+      if (site === 'youtube' && youtube.value.reason) youtubeGrantChanged.value = true;
+    }),
+    listen<string>('browser-auth-error', e => showError(e.payload)),
+  ]);
+  const cleanup = () => listeners.forEach(stop => stop());
+  try {
+    void syncYouTube().catch(showError);
+    const state = await command<Snapshot>('queue_snapshot');
+    Object.assign(snapshot, state);
+    Object.assign(settings, state.settings);
+    ready.value = true;
+    return cleanup;
+  } catch (e) {
     cleanup();
-    tools();
-    browserErrors();
-  };
+    throw e;
+  }
 }
 export function frozenSettings() {
   return JSON.parse(JSON.stringify(settings)) as Settings;
@@ -75,7 +172,7 @@ export function frozenSettings() {
 export async function saveSettings() {
   const origin = activePage.value;
   await command("save_settings", { settings: frozenSettings() });
-  notify("默认设置已保存，仅影响之后添加的任务。", origin);
+  notify("设置已保存", origin);
 }
 export async function action(id: string, action: string) {
   try {
@@ -112,30 +209,13 @@ export async function addTasks(
       settings: { ...frozenSettings(), ...overrides },
     },
   });
-  notify(`已添加 ${count} 项${
-    count < sources.length ? "，相同等待任务已去重" : ""
-  }`, kind);
+  const skipped = sources.length - count;
+  const status = start ? (snapshot.paused ? '已加入暂停的队列' : '已加入队列') : '已加入等待队列';
+  notify(count ? `${count} 项${status}${skipped ? '，已跳过 ' + skipped + ' 项重复任务' : ''}` : '相同任务已在队列中', kind);
   return count;
 }
-export function parseLinks(text: string) {
-  const lines = text.replace(/^\uFEFF/, "").split(/\r?\n/).map((s) => s.trim())
-    .filter(Boolean);
-  const unique = [...new Set(lines)];
-  const valid = unique.filter((s) => {
-    try {
-      const u = new URL(s);
-      return ["https:", "http:"].includes(u.protocol);
-    } catch {
-      return false;
-    }
-  });
-  return {
-    valid,
-    invalid: unique.filter((s) => !valid.includes(s)),
-    duplicates: lines.length - unique.length,
-  };
-}
 export function label(t: Task) {
+  if (heldByYouTube(t)) return youtube.value.reason === 'rate' ? '等待重试' : '等待验证';
   return ({
     awaiting_name: "等待选择文件名",
     paused: t.stage,

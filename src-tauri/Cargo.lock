@@ -2006,8 +2006,9 @@ checksum = "616ec5685824bcc94416c6d4a7a446eea774a31efd7062c8480ba6fd06d7a6e5"
 
 [[package]]
 name = "lumen-video-downloader"
-version = "0.5.4"
+version = "0.6.6"
 dependencies = [
+ "getrandom 0.3.4",
  "rfd",
  "serde",
  "serde_json",
