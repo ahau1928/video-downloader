@@ -9,13 +9,15 @@ export interface SeasonItem {
   cover: string | null;
   duration: number | null;
 }
-interface DirectoryPage {
-  name: string;
-  folder: string;
+interface PageEntries {
   page: number;
   page_size: number;
   total: number;
   items: SeasonItem[];
+}
+interface DirectoryPage extends PageEntries {
+  name: string;
+  folder: string;
 }
 
 export function seasonNumber(position: number, total: number) {
@@ -60,14 +62,18 @@ export function useBiliSeason(url: string, plan: () => Settings, done: () => voi
     pending = id;
     loading.value = page;
     try {
-      const data = await command<DirectoryPage>('bili_season_page', {url, page, id, network:proxySettings.value});
+      const data = await command<PageEntries & Partial<DirectoryPage>>('bili_season_page', {url, page, id, network:proxySettings.value});
       if (pending !== id || disposed) return;
-      if (data.page !== page || !data.total || !data.page_size ||
+      // Series names come from a separate endpoint, requested only on page 1.
+      const name = first.value?.name ?? data.name;
+      const folder = first.value?.folder ?? data.folder;
+      if (!name || !folder || data.page !== page || !data.total || !data.page_size ||
           (first.value && (data.total !== first.value.total || data.page_size !== first.value.page_size))) {
         throw Error('合集目录已变化，请清空链接后重新读取。');
       }
-      pages.set(page,data);
-      return data;
+      const result = {...data, name, folder};
+      pages.set(page,result);
+      return result;
     } catch (e) {
       if (pending === id && !disposed) error.value = String(e);
     } finally {

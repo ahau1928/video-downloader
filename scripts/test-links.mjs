@@ -2,15 +2,32 @@ import assert from "node:assert/strict";
 import { parseLinks, isVideoLink, isYouTubeLink, isBiliSeason, linkKey } from "../src/links.ts";
 
 const season = 'https://space.bilibili.com/10000001/lists/20000002?type=season';
+const series = season.replace('type=season', 'type=series');
+const oldSeries = 'https://space.bilibili.com/1/channel/seriesdetail?sid=42';
 assert.ok(isBiliSeason(season));
 assert.ok(isBiliSeason(season.replace('?type=season', '/?from=share')));
 assert.ok(isBiliSeason('https://space.bilibili.com/1/channel/collectiondetail?sid=42'));
+for (const url of [series, series.replace('?type=', '/?from=share&type=') + '#top',
+  oldSeries, oldSeries + '&type=series']) {
+  assert.ok(isBiliSeason(url), url);
+  assert.deepEqual(parseLinks('【分享】 ' + url + '。').valid, [url]);
+  assert.deepEqual(parseLinks('[' + url + '](' + url + ')').valid, [url]);
+  assert.equal(linkKey(url), url);
+}
+const batch = parseLinks('https://www.bilibili.com/video/BV1Demo00001\n' + series + '\n' + series);
+assert.equal(batch.valid.find(isBiliSeason), series);
+assert.equal(batch.duplicates, 1);
+assert.deepEqual(parseLinks(season + '\n' + series).valid, [season, series]);
 assert.deepEqual(parseLinks('\\\n' + season.replace(':','\\:') + ' \\').valid, [season]);
 assert.deepEqual(parseLinks(season + '\\').valid, [season]);
-for (const other of [season.replace('season','series'), season + '&type=series',
+for (const other of [season.replace('season','unknown'), season + '&type=series',
+  series.replace('series',''), series + '&type=series', series + '&type=',
+  series.replace('.com/', '.com:9876/'), series.replace('10000001','0'),
+  oldSeries + '&sid=43', oldSeries + '&type=season', oldSeries.replace('42','0'),
+  oldSeries.replace('seriesdetail', 'collectiondetail') + '&type=series',
   season.replace('.com/', '.com.invalid/'),season.replace('space.', 'user@space.'),
   season.replace('20000002','0'), 'https://www.bilibili.com/video/BV1Demo00001?p=1']) {
-  assert.equal(isBiliSeason(other),false);
+  assert.equal(isBiliSeason(other),false,other);
 }
 
 for (const value of ["", "ftp://invalid", "no link", "javascript:alert(1)", "http://", "https://a/ b"]) {

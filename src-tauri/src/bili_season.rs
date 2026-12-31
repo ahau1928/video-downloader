@@ -3,11 +3,13 @@
 use crate::{network, preview, process};
 use serde::Serialize;
 use serde_json::Value;
-use std::{fs, path::Path, time::Duration};
+use std::{fs, path::Path, sync::{Arc, atomic::AtomicBool}, thread, time::Duration};
 use sha2::{Digest, Sha256};
 use tauri::Url;
 
-const API: &str = "https://api.bilibili.com/x/polymer/web-space/seasons_archives_list";
+const SEASON_API: &str = "https://api.bilibili.com/x/polymer/web-space/seasons_archives_list";
+const SERIES_API: &str = "https://api.bilibili.com/x/series/archives";
+const SERIES_INFO: &str = "https://api.bilibili.com/x/series/series";
 const INVALID: &str = "请粘贴 B 站个人空间中的合集链接。";
 const CHANGED: &str = "B 站返回的目录与当前合集不匹配，请重新读取。";
 const UNAVAILABLE: &str = "暂时无法读取 B 站合集，请检查网络和代理，稍后重试。";
@@ -38,14 +40,21 @@ pub(crate) fn cover_url(raw: &str) -> Option<String> {
     Some(url.to_string())
 }
 
+#[derive(Debug, PartialEq, Clone, Copy)]
+enum Kind {
+    Season,
+    Series,
+}
+
 #[derive(Debug, PartialEq)]
 struct Season {
+    kind: Kind,
     mid: u64,
     sid: u64,
 }
 
 fn positive_id(value: &str) -> Option<u64> {
-    if !value.bytes().all(|b| b.is_ascii_digit()) { return None; }
+    if value.starts_with('0') || !value.bytes().all(|b| b.is_ascii_digit()) { return None; }
     value.parse::<u64>().ok().filter(|&n| n > 0)
 }
 
@@ -59,35 +68,73 @@ impl Season {
             return None;
         }
         let mut types = url.query_pairs().filter(|(key, _)| key == "type");
-        if types.next().is_some_and(|(_, t)| t != "season") || types.next().is_some() {
-            return None;
-        }
+        let explicit = match types.next().as_ref().map(|(_, t)| t.as_ref()) {
+            None => None,
+            Some("season") => Some(Kind::Season),
+            Some("series") => Some(Kind::Series),
+            _ => return None,
+        };
+        if types.next().is_some() { return None; }
         let parts: Vec<_> = url.path().strip_prefix('/')?.trim_end_matches('/').split('/').collect();
-        let (mid, sid) = match parts.as_slice() {
-            [mid, "lists", sid] => (positive_id(mid)?, positive_id(sid)?),
-            [mid, "channel", "collectiondetail"] => {
+        let (mid, sid, kind) = match parts.as_slice() {
+            [mid, "lists", sid] => (positive_id(mid)?, positive_id(sid)?, explicit.unwrap_or(Kind::Season)),
+            [mid, "channel", path @ ("collectiondetail" | "seriesdetail")] => {
+                let kind = if *path == "seriesdetail" { Kind::Series } else { Kind::Season };
+                if explicit.is_some_and(|t| t != kind) { return None; }
                 let mut ids = url.query_pairs().filter(|(key, _)| key == "sid");
                 let sid = positive_id(&ids.next()?.1)?;
                 if ids.next().is_some() { return None; }
-                (positive_id(mid)?, sid)
+                (positive_id(mid)?, sid, kind)
             }
             _ => return None,
         };
-        Some(Self { mid, sid })
+        Some(Self { kind, mid, sid })
     }
 
-    fn fetch(&self, page: u32, network: &network::ProxySettings) -> Result<SeasonPage, String> {
+    fn page_url(&self, page: u32) -> String {
+        match self.kind {
+            Kind::Season => format!("{SEASON_API}?mid={}&season_id={}&page_num={page}&page_size=30", self.mid, self.sid),
+            Kind::Series => format!("{SERIES_API}?mid={}&series_id={}&only_normal=true&sort=desc&pn={page}&ps=30", self.mid, self.sid),
+        }
+    }
+
+    fn info_url(&self, page: u32) -> Option<String> {
+        // A series has a separate title endpoint. The UI keeps the first page
+        // for the lifetime of the selection, so subsequent pages need only rows.
+        (self.kind == Kind::Series && page == 1)
+            .then(|| format!("{SERIES_INFO}?series_id={}", self.sid))
+    }
+
+    fn fetch(&self, page: u32, network: &network::ProxySettings, flag: Arc<AtomicBool>) -> Result<SeasonPage, String> {
         if page == 0 { return Err(INVALID.into()); }
-        let proxy = network.resolve(API)?.unwrap_or_default();
-        let endpoint = format!("{API}?mid={}&season_id={}&page_num={page}&page_size=30", self.mid, self.sid);
-        let referer = format!("https://space.bilibili.com/{}/lists/{}?type=season", self.mid, self.sid);
+        let endpoint = self.page_url(page);
+        let Some(info_url) = self.info_url(page) else {
+            return self.decode(&self.request(&endpoint, network)?, page, None);
+        };
+        // Fetch the title alongside the first 30 entries. Both requests stop
+        // when the user cancels or replaces the preview.
+        thread::scope(|scope| {
+            let info = scope.spawn(move || {
+                process::set_cancel(Some(flag));
+                self.request(&info_url, network)
+            });
+            let entries = self.request(&endpoint, network);
+            let header = info.join().map_err(|_| UNAVAILABLE)?;
+            self.decode(&entries?, page, Some(&header?))
+        })
+    }
+
+    fn request(&self, endpoint: &str, network: &network::ProxySettings) -> Result<Value, String> {
+        let proxy = network.resolve(endpoint)?.unwrap_or_default();
+        let kind = match self.kind { Kind::Season => "season", Kind::Series => "series" };
+        let referer = format!("https://space.bilibili.com/{}/lists/{}?type={kind}", self.mid, self.sid);
         // Fixed destination and a canonical referrer. Never forward link tracking
         // parameters, browser credentials or a URL supplied by a directory entry.
         let args = [
             "--disable", "-fsS", "--compressed", "--max-time", "15", "--connect-timeout", "6",
             "--max-filesize", "3145728", "--proxy", &proxy, "--referer", &referer,
             "--user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-            "--", &endpoint,
+            "--", endpoint,
         ].into_iter().map(Into::into).collect();
         let output = process::run(Path::new("curl.exe"), args, Duration::from_secs(17), |_| {})
             .map_err(|error| {
@@ -95,11 +142,10 @@ impl Season {
                 else if error.contains("412") || error.contains("429") { "B 站暂时限制了目录请求，请稍后重试。" }
                 else { UNAVAILABLE }
             })?;
-        let body: Value = serde_json::from_str(&output.stdout).map_err(|_| UNAVAILABLE)?;
-        self.decode(&body, page)
+        serde_json::from_str(&output.stdout).map_err(|_| UNAVAILABLE.into())
     }
 
-    fn decode(&self, body: &Value, requested: u32) -> Result<SeasonPage, String> {
+    fn data(body: &Value) -> Result<&Value, String> {
         match body["code"].as_i64() {
             Some(0) => {}
             Some(-352 | -412 | -799 | -509) => return Err("B 站暂时限制了目录请求，请稍后重试。".into()),
@@ -107,17 +153,43 @@ impl Season {
             Some(code) => return Err(format!("B 站暂时无法提供合集目录（{code}），请稍后重试。")),
             None => return Err(UNAVAILABLE.into()),
         }
-        let data = &body["data"];
-        let meta = &data["meta"];
-        for (field, expected) in [("mid", self.mid), ("season_id", self.sid)] {
+        Ok(&body["data"])
+    }
+
+    fn directory(&self, meta: &Value) -> Result<DirectoryInfo, String> {
+        let key = match self.kind { Kind::Season => "season_id", Kind::Series => "series_id" };
+        for (field, expected) in [("mid", self.mid), (key, self.sid)] {
             let value = &meta[field];
-            if !value.is_null() && value.as_u64().or_else(|| value.as_str().and_then(positive_id)) != Some(expected) {
+            if self.kind == Kind::Season && value.is_null() { continue; }
+            if value.as_u64().or_else(|| value.as_str().and_then(positive_id)) != Some(expected) {
                 return Err(CHANGED.into());
             }
         }
+        let title = meta["name"].as_str().map(str::trim).filter(|s| !s.is_empty());
+        let name = match self.kind {
+            Kind::Season => title.unwrap_or("B 站合集"),
+            Kind::Series => title.ok_or("未能获取 B 站系列名称，请重新读取。")?,
+        };
+        let name: String = name.chars().take(256).collect();
+        let folder = crate::queue::season::folder_name(&name)?;
+        Ok(DirectoryInfo { name, folder })
+    }
+
+    fn decode(&self, body: &Value, requested: u32, info: Option<&Value>) -> Result<SeasonPage, String> {
+        let data = Self::data(body)?;
+        let (num, size, directory) = match self.kind {
+            Kind::Season => ("page_num", "page_size", Some(self.directory(&data["meta"])?)),
+            Kind::Series => {
+                let directory = if requested == 1 {
+                    let header = Self::data(info.ok_or(UNAVAILABLE)?)?;
+                    Some(self.directory(&header["meta"])?)
+                } else { None };
+                ("num", "size", directory)
+            }
+        };
         let number = |key: &str| data["page"][key].as_u64().and_then(|n| u32::try_from(n).ok()).ok_or(CHANGED);
-        let page = number("page_num")?;
-        let page_size = number("page_size")?;
+        let page = number(num)?;
+        let page_size = number(size)?;
         let total = number("total")?;
         if total == 0 { return Err("这个合集还没有公开的视频。".into()); }
         if page != requested || page == 0 || !(1..=100).contains(&page_size) || page > total.div_ceil(page_size) {
@@ -142,10 +214,7 @@ impl Season {
                 duration: item["duration"].as_u64(),
             })
         }).collect();
-        let name = meta["name"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("B 站合集");
-        let name: String = name.chars().take(256).collect();
-        let folder = crate::queue::season::folder_name(&name)?;
-        Ok(SeasonPage { name, folder, total, page, page_size, items })
+        Ok(SeasonPage { directory, total, page, page_size, items })
     }
 }
 
@@ -159,9 +228,15 @@ struct Entry {
 }
 
 #[derive(Serialize, Debug)]
-pub struct SeasonPage {
+struct DirectoryInfo {
     name: String,
     folder: String,
+}
+
+#[derive(Serialize, Debug)]
+pub struct SeasonPage {
+    #[serde(flatten)]
+    directory: Option<DirectoryInfo>,
     total: u32,
     page: u32,
     page_size: u32,
@@ -234,8 +309,8 @@ pub async fn bili_season_page(url: String, page: u32, network: network::ProxySet
     let season = Season::parse(&url).ok_or(INVALID)?;
     let flag = preview::begin(id);
     tauri::async_runtime::spawn_blocking(move || {
-        process::set_cancel(Some(flag));
-        let result = season.fetch(page, &network);
+        process::set_cancel(Some(flag.clone()));
+        let result = season.fetch(page, &network, flag);
         process::set_cancel(None);
         result
     }).await.map_err(|_| "合集读取失败，请重试。".to_string())?
@@ -279,11 +354,19 @@ mod tests {
 
     #[test]
     fn season_urls_are_unambiguous_and_site_scoped() {
-        let expected = Season { mid: 12, sid: 34 };
+        let expected = Season { kind: Kind::Season, mid: 12, sid: 34 };
         for path in ["lists/34?type=season&spm=abc", "lists/34/", "channel/collectiondetail?foo=1&sid=34"] {
             assert_eq!(Season::parse(&format!("https://space.bilibili.com/12/{path}")).unwrap(), expected);
         }
-        for bad in ["https://space.bilibili.com/12/lists/34?type=series", "https://space.bilibili.com/12/lists/34?type=season&type=series",
+        let series = Season { kind: Kind::Series, mid: 12, sid: 34 };
+        for path in ["lists/34?type=series&spm=abc", "channel/seriesdetail?sid=34", "channel/seriesdetail?type=series&sid=34"] {
+            assert_eq!(Season::parse(&format!("https://space.bilibili.com/12/{path}")).unwrap(), series);
+        }
+        for bad in ["https://space.bilibili.com/12/lists/34?type=unsupported",
+            "https://space.bilibili.com/12/channel/seriesdetail?sid=34&type=season",
+            "https://space.bilibili.com/12/channel/collectiondetail?sid=34&type=series",
+            "https://space.bilibili.com/12/channel/seriesdetail?sid=34&sid=56",
+            "https://space.bilibili.com/12/lists/34?type=series&type=series", "https://space.bilibili.com/12/lists/34?type=season&type=series",
             "https://space.bilibili.com.evil.test/12/lists/34", "https://space.bilibili.com/12/lists/0",
             "https://user@space.bilibili.com/12/lists/34", "https://space.bilibili.com/12/channel/collectiondetail?sid=34&sid=56",
             "https://www.bilibili.com/video/BV1Demo00001", "file://space.bilibili.com/12/lists/34"] {
@@ -293,7 +376,7 @@ mod tests {
 
     #[test]
     fn directory_keeps_original_positions_and_only_bv_entries() {
-        let season = Season { mid: 12, sid: 34 };
+        let season = Season { kind: Kind::Season, mid: 12, sid: 34 };
         let data = json!({"code":0, "data":{
             "meta":{"name":"合集·示例", "mid": "12", "season_id":34},
             "page":{"page_num":3,"page_size":30,"total":63},
@@ -302,25 +385,80 @@ mod tests {
                 {"bvid":"BV1/../../..","title":"不可用"},
                 {"bvid":"BV1Demo00002","title":""}
             ]}});
-        let result = season.decode(&data,3).unwrap();
+        let result = season.decode(&data,3,None).unwrap();
         assert_eq!(result.items.len(),2);
         assert_eq!(result.items[0].duration,Some(27));
-        assert_eq!(result.folder,"合集·示例");
+        assert_eq!(result.directory.unwrap().folder,"合集·示例");
         assert_eq!(result.items[0].cover.as_deref(),Some("https://i0.hdslb.com/bfs/archive/a.jpg"));
         assert!(result.items[1].cover.is_none());
         assert_eq!(result.items[1].position,63);
         assert_eq!(result.items[1].title,"BV1Demo00002");
-        assert!(season.decode(&data,2).is_err());
-        assert!(Season {mid:11,sid:34}.decode(&data,3).is_err());
-        assert!(Season {mid:12,sid:35}.decode(&data,3).is_err());
+        assert!(season.decode(&data,2,None).is_err());
+        assert!(Season {kind:Kind::Season,mid:11,sid:34}.decode(&data,3,None).is_err());
+        assert!(Season {kind:Kind::Season,mid:12,sid:35}.decode(&data,3,None).is_err());
+    }
+
+    #[test]
+    fn series_uses_separate_title_only_on_first_page() {
+        let series = Season::parse("https://space.bilibili.com/12/lists/34?type=series&from=share").unwrap();
+        assert_eq!(series.info_url(1).unwrap(), format!("{SERIES_INFO}?series_id=34"));
+        assert!(series.info_url(34).is_none());
+        assert_eq!(series.page_url(34),
+            format!("{SERIES_API}?mid=12&series_id=34&only_normal=true&sort=desc&pn=34&ps=30"));
+        let season = Season::parse("https://space.bilibili.com/12/lists/34").unwrap();
+        assert!(season.info_url(1).is_none());
+        assert_eq!(season.page_url(1), format!("{SEASON_API}?mid=12&season_id=34&page_num=1&page_size=30"));
+    }
+
+    #[test]
+    fn series_header_and_last_page_preserve_directory_and_positions() {
+        let series = Season { kind: Kind::Series, mid: 12, sid: 34 };
+        let info = json!({"code":0,"data":{"meta":{"series_id":34,"mid":"12","name":"系列:示例"}}});
+        let mut page = json!({"code":0,"data":{
+            "page":{"num":1,"size":30,"total":1000},
+            "archives":[{"bvid":"BV1Demo00001","title":"样例","duration":31,
+                         "pic":"http://i2.hdslb.com/bfs/archive/cover.jpg"}]
+        }});
+        let first = serde_json::to_value(series.decode(&page,1,Some(&info)).unwrap()).unwrap();
+        assert_eq!(first["name"],"系列:示例");
+        assert_eq!(first["folder"],"系列_示例");
+        assert_eq!(first["items"][0]["cover"],"https://i2.hdslb.com/bfs/archive/cover.jpg");
+        assert_eq!(first["items"][0]["position"],1);
+        assert_eq!(first["total"],1000);
+        assert_eq!(first["page_size"],30);
+        page["data"]["page"]["num"] = json!(34);
+        page["data"]["archives"] = json!(vec![json!({"bvid":"BV1Demo00002"});10]);
+        let last = serde_json::to_value(series.decode(&page,34,None).unwrap()).unwrap();
+        assert!(last.get("name").is_none());
+        assert_eq!(last["items"][0]["position"],991);
+        assert_eq!(last["items"][9]["position"],1000);
+        assert!(series.decode(&page,33,None).is_err());
+    }
+
+    #[test]
+    fn reject_wrong_series_or_failed_title_response() {
+        let series = Season { kind: Kind::Series, mid: 12, sid: 34 };
+        let page = json!({"code":0,"data":{
+            "page":{"num":1,"size":30,"total":1},"archives":[{"bvid":"BV1Demo00001"}]
+        }});
+        for info in [
+            json!({"code":0,"data":{"meta":{"mid":12,"series_id":35,"name":"A"}}}),
+            json!({"code":0,"data":{"meta":{"mid":13,"series_id":34,"name":"B"}}}),
+            json!({"code":0,"data":{"meta":{"mid":12,"series_id":34,"name":"  "}}}),
+            json!({"code":0,"data":{"meta":{"name":"C"}}}),
+        ] {
+            assert!(series.decode(&page,1,Some(&info)).is_err());
+        }
+        assert!(series.decode(&page,1,None).is_err());
+        assert!(series.decode(&page,1,Some(&json!({"code":-412}))).unwrap_err().contains("限制"));
     }
 
     #[test]
     fn reject_empty_wrong_or_limited_pages() {
-        let s = Season { mid: 1, sid: 2 };
+        let s = Season { kind: Kind::Season, mid: 1, sid: 2 };
         for data in [json!({"code":-352}),json!({"code":0,"data":{"page":{"total":0,"page_size":30,"page_num":1}}}),
             json!({"code":0,"data":{"page":{"total":10,"page_size":0,"page_num":1},"archives":[]}})] {
-            assert!(s.decode(&data,1).is_err());
+            assert!(s.decode(&data,1,None).is_err());
         }
     }
 }

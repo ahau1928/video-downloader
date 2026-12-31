@@ -16,12 +16,13 @@ export function isVideoLink(value: string) {
 export function isBiliSeason(value: string): boolean {
   const url = httpUrl(value);
   if (!url || url.hostname !== 'space.bilibili.com' || url.username || url.password || url.port) return false;
-  const types = url.searchParams.getAll('type');
-  if (types.length > 1 || (types.length && types[0] !== 'season')) return false;
+  const [type, duplicate] = url.searchParams.getAll('type');
+  if (duplicate !== undefined || (type !== undefined && type !== 'season' && type !== 'series')) return false;
   if (/^\/[1-9]\d*\/lists\/[1-9]\d*\/*$/.test(url.pathname)) return true;
+  const legacy = /^\/[1-9]\d*\/channel\/(collectiondetail|seriesdetail)\/*$/.exec(url.pathname);
+  if (!legacy || (type && type !== (legacy[1] === 'seriesdetail' ? 'series' : 'season'))) return false;
   const ids = url.searchParams.getAll('sid');
-  return /^\/[1-9]\d*\/channel\/collectiondetail\/*$/.test(url.pathname)
-    && ids.length === 1 && /^[1-9]\d*$/.test(ids[0]);
+  return ids.length === 1 && /^[1-9]\d*$/.test(ids[0]);
 }
 
 function youtubeUrl(value: string): URL | null {
@@ -63,7 +64,10 @@ export function parseLinks(text: string) {
   const seen = new Set<string>();
   let duplicates = 0;
   for (const raw of text.replace(/^\uFEFF/, "").split(/\r\n?|\n/)) {
-    const line = raw.trim().replace(/(https?)\\:(?=\/\/space\.bilibili\.com\/)/ig, '$1:');
+    const line = raw.trim()
+      .replace(/(https?)\\:(?=\/\/space\.bilibili\.com\/)/ig, '$1:')
+      // A Markdown share may include the same URL as its label and target.
+      .replace(/\[(https?:\/\/space\.bilibili\.com\/[^\s\]]+)\]\(\1\)/g, '$1');
     if (!line || line === '\\') continue;
     const found = line.match(/https?:\/\/[^\s<>"“”【】「」《》，。；！？、（）]+/gi);
     for (let item of found ?? [line]) {

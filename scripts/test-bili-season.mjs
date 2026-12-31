@@ -6,7 +6,8 @@ import { fileURLToPath } from 'node:url';
 import { createServer } from 'vite';
 import { createRenderer, nextTick } from 'vue';
 
-const url = 'https://space.bilibili.com/10000001/lists/20000002?type=season';
+const season = 'https://space.bilibili.com/10000001/lists/20000002?type=season';
+const series = 'https://space.bilibili.com/10000001/lists/20000002?type=series&from=share';
 // Entry 4 repeats the previous page's last video with a different title.
 const rows = [...'1233456'].map((suffix, index) => ({
   bvid: 'BV1Demo0000' + suffix, position: index + 1,
@@ -34,24 +35,31 @@ const server = await createServer({
 const renderer = createRenderer({createComment: () => ({}), insert() {}, remove() {}, nextSibling() {}});
 try {
   const store = await server.ssrLoadModule('/src/store.ts');
+  const {usePreview} = await server.ssrLoadModule('/src/usePreview.ts');
   const {useBiliSeason, seasonNumber} = await server.ssrLoadModule('/src/useBiliSeason.ts');
   assert.equal(seasonNumber(32,82), '032');
   assert.equal(seasonNumber(27,1200), '0027');
   const {settings, frozenSettings} = store;
   store.ready.value = true;
 
-  async function scenario(run) {
+  async function scenario(run, url = season, directory = page) {
     Object.assign(settings, {quality_height: 1080, output_mode: 'compatible', output_dir: '视频目录'});
     settings.subtitles.enabled = true;
     const plan = frozenSettings();
-    const s = {trace: [], pages: [], adds: [], canceled: [], finished: 0, read: page,
+    const first = directory(1);
+    const s = {trace: [], pages: [], adds: [], canceled: [], finished: 0, read: directory,
       add: r => r.sources.length};
     const unexpected = [];
     ipc = async (cmd, args) => {
       if (cmd === 'bili_season_page') {
         s.trace.push('read' + args.page);
         s.pages.push(args);
-        return s.read(args.page);
+        const result = await s.read(args.page);
+        if (url === series && args.page > 1) {
+          const {name, folder, ...entries} = result;
+          return entries;
+        }
+        return result;
       }
       if (cmd === 'add_tasks') {
         const request = structuredClone(args.request);
@@ -71,7 +79,7 @@ try {
       assert.deepEqual(s.adds.flatMap(r => r.season.covers), expected.map(row => row.cover));
       for (const r of s.adds) {
         assert.equal(r.season.name,'分页测试合集');
-        assert.equal(r.season.total,rows.length);
+        assert.equal(r.season.total,first.total);
         assert.equal(r.kind, 'download');
         assert.equal(r.start, start);
         assert.equal(r.metadata, null);
@@ -82,7 +90,10 @@ try {
     };
     let panel;
     const app = renderer.createApp({setup() {
-      panel = useBiliSeason(url, frozenSettings, () => s.finished++);
+      const preview = usePreview(() => {});
+      preview.pasteUrl(url);
+      assert.ok(preview.season.value, 'paste must route to the directory, not the single-video probe');
+      panel = useBiliSeason(preview.url.value, frozenSettings, () => s.finished++);
       return () => null;
     }});
     app.mount({});
@@ -92,8 +103,8 @@ try {
       assert.deepEqual(s.trace, ['read1'], 'start reading immediately');
       await settle();
       assert.deepEqual(s.trace, ['read1'], 'preview must not fetch later pages or add tasks');
-      assert.deepEqual(panel.current.value, page(1));
-      assert.equal(panel.pageCount.value, 3);
+      assert.deepEqual(panel.current.value, first);
+      assert.equal(panel.pageCount.value, Math.ceil(first.total / first.page_size));
       await run(panel, s);
       assert.deepEqual(unexpected, [], 'no per-video probes, artwork requests or unrelated IPC');
       for (const request of s.pages) {
@@ -104,7 +115,7 @@ try {
     } finally { s.dispose(); }
   }
 
-  await scenario(async (p, s) => {
+  for (const source of [season, series]) await scenario(async (p, s) => {
     const firstCommit = deferred();
     s.add = r => s.adds.length === 1 ? firstCommit.promise : r.sources.length;
     const downloading = p.downloadAll();
@@ -118,7 +129,25 @@ try {
     assert.equal(p.processed.value, 7);
     assert.equal(p.added.value, 6);
     assert.equal(s.finished, 1);
-  });
+  }, source);
+
+  // An entire 1,000-entry series still starts with one page and alternates
+  // directory reads with queue commits, including the short final page.
+  const longSeries = Array.from({length:1000}, (_, i) => ({
+    ...rows[0], bvid: 'BV1Demo' + String(i + 1).padStart(5, '0'), position: i + 1,
+  }));
+  await scenario(async (p, s) => {
+    assert.equal(p.pageCount.value, 34);
+    await p.downloadAll();
+    assert.deepEqual(s.trace, Array.from({length:34}, (_, i) =>
+      ['read' + (i + 1), i === 33 ? 'add10' : 'add30']).flat());
+    s.checkQueue(longSeries, true);
+    assert.equal(p.added.value, 1000);
+    assert.equal(s.finished, 1);
+  }, series, n => ({
+    ...page(n), total: longSeries.length, page_size: 30,
+    items: longSeries.slice((n - 1) * 30, n * 30),
+  }));
 
   await scenario(async (p, s) => {
     s.read = () => { throw Error('page unavailable'); };
@@ -138,9 +167,10 @@ try {
     assert.equal(s.finished, 1);
   });
 
-  for (const start of [true, false]) await scenario(async (p, s) => {
+  for (const [source, start] of [[season, true], [season, false], [series, true], [series, false]]) await scenario(async (p, s) => {
     for (const n of [3, 2, 1]) {
       await p.visit(n);
+      assert.equal(p.current.value.folder, '分页测试合集');
       const row = p.current.value.items.at(-1);
       p.picked.set(row.bvid, row);
     }
@@ -149,7 +179,7 @@ try {
     s.checkQueue([rows[2], rows[5], rows[6]], start);
     assert.equal(p.picked.size, 0);
     assert.equal(s.finished, 1);
-  });
+  }, source);
 
   await scenario(async (p, s) => {
     const late = deferred();
@@ -178,7 +208,7 @@ try {
     s.checkQueue(rows.slice(0, 3), true);
     assert.equal(s.finished, 0);
   });
-  console.log('Bilibili season tests passed: lazy pages, queue order, deduplication, settings, retry, selection and cancellation.');
+  console.log('Bilibili season and series tests passed: paste routing, lazy pages, queue order, deduplication, settings, retry, selection and cancellation.');
 } finally {
   await server.close();
 }

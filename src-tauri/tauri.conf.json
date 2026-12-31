@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "视频下载器",
-  "version": "0.6.6",
+  "version": "0.6.8",
   "identifier": "com.jasonpan.video-downloader",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -46,6 +46,7 @@
     ],
     "windows": {
       "nsis": {
+        "template": "windows/installer.nsi",
         "displayLanguageSelector": false,
         "languages": [
           "SimpChinese"

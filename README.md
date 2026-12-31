@@ -2,17 +2,19 @@
 
 在 Windows 上下载 YouTube、哔哩哔哩、Vimeo 等网站的视频，按需保存音频、SRT 字幕，或批量转码本地文件。
 
-**[下载 v0.6.6 安装包 · Windows x64](https://github.com/ahau1928/video-downloader/releases/download/v0.6.6/video-downloader_0.6.6_x64-setup.exe)**　[本版更新](https://github.com/ahau1928/video-downloader/releases/tag/v0.6.6)　[历史版本](https://github.com/ahau1928/video-downloader/releases)　[校验文件](https://github.com/ahau1928/video-downloader/releases/download/v0.6.6/SHA256.txt)
+**[下载 v0.6.8 安装包 · Windows x64](https://github.com/ahau1928/video-downloader/releases/download/v0.6.8/video-downloader_0.6.8_x64-setup.exe)**　[本版更新](https://github.com/ahau1928/video-downloader/releases/tag/v0.6.8)　[历史版本](https://github.com/ahau1928/video-downloader/releases)　[校验文件](https://github.com/ahau1928/video-downloader/releases/download/v0.6.8/SHA256.txt)
 
 ![视频下载页，包含链接输入框、画质选择和带缩略图的任务列表](docs/images/download.png)
 
 *本文截图使用示例视频和路径。请仅下载你有权保存的内容。*
 
-[快速开始](#快速开始) · [B 站合集](#b-站合集) · [音轨与字幕](#音轨与字幕) · [视频转码](#视频转码) · [网络与账号](#网络与账号) · [常见问题](#常见问题) · [开发与构建](docs/build.md)
+[快速开始](#快速开始) · [B 站合集与系列](#b-站合集与系列) · [音轨与字幕](#音轨与字幕) · [视频转码](#视频转码) · [网络与账号](#网络与账号) · [常见问题](#常见问题) · [开发与构建](docs/build.md)
 
 ## 快速开始
 
-1. **安装**　运行 `video-downloader_0.6.6_x64-setup.exe`。升级前请暂停任务并退出旧版，原有设置和任务历史会保留。安装包已包含下载、合并和转码工具，无需手动配置环境变量。首次安装可能需要联网获取 WebView2。
+**已有旧版？** 暂停任务并退出下载器，打开新安装包，确认原安装目录后点击“立即升级”。可从 v0.6.6 直接升级，设置和任务记录会保留。[覆盖升级说明](docs/release-0.6.8.md)
+
+1. **安装**　运行 `video-downloader_0.6.8_x64-setup.exe`。安装包已包含下载、合并和转码工具，无需手动配置环境变量。首次安装可能需要联网获取 WebView2。
 2. **粘贴链接**　在“视频下载”页按 **Ctrl + V**，也可以粘贴含链接的分享文字。单条链接会自动解析，多条链接会打开批量确认框。
 3. **确认输出**　选择画质、输出方式和保存目录。标题和可用格式出现后即可操作，封面和部分音频参数会在后台补齐。
 4. **开始下载**　点击“开始下载”或按 **Ctrl + Enter**。想稍后再下就选“仅加入队列”，之后可单独启动或点击“开始等待任务”。完成后点击任务右侧的文件夹图标找到文件。
@@ -26,9 +28,16 @@
 
 默认同时下载 2 项、转码 1 项。“暂停队列”会暂停两类任务。“继续队列”会保留手动加入的等待任务。重启应用后可手动恢复未完成任务，续传能力取决于源站，未完成的转码需要重新编码。
 
-## B 站合集
+## B 站合集与系列
 
-把 UP 主空间的**合集链接**单独粘贴到下载页，例如 `https://space.bilibili.com/<用户ID>/lists/<合集ID>?type=season`。也支持旧版 `channel/collectiondetail?sid=…` 链接。普通 BV 视频的分 P 不会在这里逐个展开。
+将 UP 主空间的列表链接单独粘贴到下载页。请保留 `type` 参数，它决定软件读取哪一种目录。
+
+| 类型 | 链接示例 | 兼容的旧版路径 |
+| --- | --- | --- |
+| 合集 | `https://space.bilibili.com/<用户ID>/lists/<合集ID>?type=season` | `channel/collectiondetail?sid=…` |
+| 系列 | `https://space.bilibili.com/<用户ID>/lists/<系列ID>?type=series` | `channel/seriesdetail?sid=…` |
+
+如果旧版解析系列时提示 HTTP 412，升级后请重新粘贴链接。普通 BV 视频的分 P 不会逐个展开。[系列下载说明](docs/release-0.6.7.md)
 
 - **下载全部**　读取第一页就能入队，后台继续补齐后续目录。轮到某条视频时才解析它的格式和下载地址。
 - **选择视频**　可以跨页勾选或全选本页，再点“下载所选”。翻页会保留选择。若只想排队，点“仅加入队列”。
@@ -103,7 +112,7 @@ D:\视频\
 本版安装包未进行代码签名。在安装包所在目录打开 PowerShell，运行以下命令，将结果与同一版本 `SHA256.txt` 中对应文件的值比对。
 
 ```powershell
-Get-FileHash .\video-downloader_0.6.6_x64-setup.exe -Algorithm SHA256
+Get-FileHash .\video-downloader_0.6.8_x64-setup.exe -Algorithm SHA256
 ```
 
 [反馈问题](https://github.com/ahau1928/video-downloader/issues) 时请附软件版本、Windows 版本、操作步骤和错误文字，并遮盖账号、Cookie、个人路径和带访问令牌的链接。
