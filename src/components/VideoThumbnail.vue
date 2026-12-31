@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { FileVideo } from '@lucide/vue';
 import { biliImageUrl, requestCover } from '../biliCovers';
-import { proxySettings } from '../store';
+import { biliHeld, proxySettings } from '../store';
 
 const props = defineProps<{ source?: string | null }>();
 const frame = ref<HTMLElement>();
@@ -20,7 +20,7 @@ onMounted(() => {
 onBeforeUnmount(() => observer?.disconnect());
 
 watch(() => props.source, () => { image.value = remote.value ? '' : props.source || ''; }, {immediate:true});
-watch([remote,visible,proxySettings], ([url,near], _, onCleanup) => {
+watch([remote,visible,proxySettings,biliHeld], ([url,near], _, onCleanup) => {
   if (!near || !url || image.value) return;
   const cancel = requestCover(url, data => { image.value = data; });
   if (cancel) onCleanup(cancel);

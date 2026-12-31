@@ -13,6 +13,12 @@ export function isVideoLink(value: string) {
   return httpUrl(value) !== null;
 }
 
+export function isBiliLink(value: string): boolean {
+  const host = httpUrl(value.trim())?.hostname.replace(/\.+$/, '');
+  return !!host && (host === 'bilibili.com' || host.endsWith('.bilibili.com') ||
+    host === 'b23.tv' || host.endsWith('.b23.tv'));
+}
+
 export function isBiliSeason(value: string): boolean {
   const url = httpUrl(value);
   if (!url || url.hostname !== 'space.bilibili.com' || url.username || url.password || url.port) return false;

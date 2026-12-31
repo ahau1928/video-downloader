@@ -1,11 +1,11 @@
 //! Read a page of public directory entries. The queue resolves media formats
 //! for each selected BV only when it has a free download slot.
-use crate::{network, preview, process};
+use crate::{network, preview, process, queue::bili, BILI_412};
 use serde::Serialize;
 use serde_json::Value;
-use std::{fs, path::Path, sync::{Arc, atomic::AtomicBool}, thread, time::Duration};
+use std::{fs, path::Path, sync::{Arc, atomic::{AtomicBool, Ordering}}, thread, time::Duration};
 use sha2::{Digest, Sha256};
-use tauri::Url;
+use tauri::{AppHandle, Url};
 
 const SEASON_API: &str = "https://api.bilibili.com/x/polymer/web-space/seasons_archives_list";
 const SERIES_API: &str = "https://api.bilibili.com/x/series/archives";
@@ -13,6 +13,30 @@ const SERIES_INFO: &str = "https://api.bilibili.com/x/series/series";
 const INVALID: &str = "请粘贴 B 站个人空间中的合集链接。";
 const CHANGED: &str = "B 站返回的目录与当前合集不匹配，请重新读取。";
 const UNAVAILABLE: &str = "暂时无法读取 B 站合集，请检查网络和代理，稍后重试。";
+const LIMITED: &str = "B 站暂时限制了目录请求，请稍后重试。";
+
+fn api_code(body: &Value) -> Option<i64> {
+    body["code"].as_i64().or_else(|| body["code"].as_str()?.parse().ok())
+}
+
+// Observe both the HTTP failure and the JSON envelope before joining the
+// two series requests. The sibling's cancellation must not hide a 412.
+fn directory_response(output: Result<String, String>, block: impl FnOnce()) -> Result<Value, String> {
+    match output {
+        Ok(json) => {
+            let body: Value = serde_json::from_str(&json).map_err(|_| UNAVAILABLE)?;
+            if !matches!(api_code(&body), Some(-412 | 412)) { return Ok(body); }
+        }
+        // The process handler has already paused Bilibili for this response.
+        Err(error) if error == BILI_412 => return Err(error),
+        Err(error) if crate::is_bili_412(&error) => {}
+        Err(_) if process::cancelled() => return Err("已停止读取合集".into()),
+        Err(error) if error.contains("429") => return Err(LIMITED.into()),
+        Err(_) => return Err(UNAVAILABLE.into()),
+    }
+    block();
+    Err(BILI_412.into())
+}
 
 // Use only Bilibili's image hosts. Older queue records often store plain HTTP
 // URLs. Drop any old resizing suffix before requesting a consistent small cover.
@@ -105,26 +129,30 @@ impl Season {
             .then(|| format!("{SERIES_INFO}?series_id={}", self.sid))
     }
 
-    fn fetch(&self, page: u32, network: &network::ProxySettings, flag: Arc<AtomicBool>) -> Result<SeasonPage, String> {
+    fn fetch(&self, app: &AppHandle, page: u32, network: &network::ProxySettings, flag: Arc<AtomicBool>) -> Result<SeasonPage, String> {
         if page == 0 { return Err(INVALID.into()); }
         let endpoint = self.page_url(page);
+        let request = |url: &str| self.request(app, url, network, &flag);
         let Some(info_url) = self.info_url(page) else {
-            return self.decode(&self.request(&endpoint, network)?, page, None);
+            return self.decode(&request(&endpoint)?, page, None);
         };
         // Fetch the title alongside the first 30 entries. Both requests stop
         // when the user cancels or replaces the preview.
         thread::scope(|scope| {
-            let info = scope.spawn(move || {
-                process::set_cancel(Some(flag));
-                self.request(&info_url, network)
+            let info = scope.spawn(|| {
+                process::set_cancel(Some(flag.clone()));
+                request(&info_url)
             });
-            let entries = self.request(&endpoint, network);
+            let entries = request(&endpoint);
             let header = info.join().map_err(|_| UNAVAILABLE)?;
+            // A 412 on the title endpoint may have cancelled the entries.
+            if header.as_ref().is_err_and(|e| e == BILI_412) { return Err(BILI_412.into()); }
             self.decode(&entries?, page, Some(&header?))
         })
     }
 
-    fn request(&self, endpoint: &str, network: &network::ProxySettings) -> Result<Value, String> {
+    fn request(&self, app: &AppHandle, endpoint: &str, network: &network::ProxySettings, flag: &AtomicBool) -> Result<Value, String> {
+        bili::check(app)?;
         let proxy = network.resolve(endpoint)?.unwrap_or_default();
         let kind = match self.kind { Kind::Season => "season", Kind::Series => "series" };
         let referer = format!("https://space.bilibili.com/{}/lists/{}?type={kind}", self.mid, self.sid);
@@ -136,19 +164,18 @@ impl Season {
             "--user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
             "--", endpoint,
         ].into_iter().map(Into::into).collect();
-        let output = process::run(Path::new("curl.exe"), args, Duration::from_secs(17), |_| {})
-            .map_err(|error| {
-                if process::cancelled() { "已停止读取合集" }
-                else if error.contains("412") || error.contains("429") { "B 站暂时限制了目录请求，请稍后重试。" }
-                else { UNAVAILABLE }
-            })?;
-        serde_json::from_str(&output.stdout).map_err(|_| UNAVAILABLE.into())
+        let output = process::run_with_input(Path::new("curl.exe"), args, Duration::from_secs(17), None, Some(app), |_| {});
+        directory_response(output.map(|o| o.stdout), || {
+            flag.store(true, Ordering::Relaxed);
+            bili::block(app);
+        })
     }
 
     fn data(body: &Value) -> Result<&Value, String> {
-        match body["code"].as_i64() {
+        match api_code(body) {
             Some(0) => {}
-            Some(-352 | -412 | -799 | -509) => return Err("B 站暂时限制了目录请求，请稍后重试。".into()),
+            Some(-412 | 412) => return Err(BILI_412.into()),
+            Some(-352 | -799 | -509) => return Err(LIMITED.into()),
             Some(-404 | -403 | -400) => return Err("找不到这个合集或无法访问，请确认链接和公开状态。".into()),
             Some(code) => return Err(format!("B 站暂时无法提供合集目录（{code}），请稍后重试。")),
             None => return Err(UNAVAILABLE.into()),
@@ -274,18 +301,17 @@ fn trim_cache(dir: &Path) {
     }
 }
 
-fn load_cover(dir: &Path, origin: &str, network: &network::ProxySettings) -> Option<String> {
+fn load_cover(dir: &Path, origin: &str, mut fetch: impl FnMut(&str) -> Result<Option<Vec<u8>>, String>) -> Option<String> {
     let path = dir.join(format!("{:x}.img", Sha256::digest(origin.as_bytes())));
     if fs::metadata(&path).is_ok_and(|m| m.len() <= CACHE_IMAGE_MAX as u64) {
         if let Some(image) = fs::read(&path).ok().and_then(|bytes| data_url(&bytes)) {
             return Some(image);
         }
     }
-    let proxy = network.resolve(origin).ok()?.unwrap_or_default();
     let small = format!("{origin}@240w_135h_1c.webp");
     for url in [small.as_str(), origin] {
-        let bytes = crate::thumbnail_bytes(url, "https://www.bilibili.com/", Some(&proxy), true);
-        let Some(bytes) = bytes else { continue };
+        // A missing image may use the original. A site hold must not retry.
+        let Some(bytes) = fetch(url).ok()? else { continue };
         let Some(image) = data_url(&bytes) else { continue };
         if bytes.len() <= CACHE_IMAGE_MAX && fs::create_dir_all(dir).is_ok()
             && fs::write(&path, &bytes).is_ok() {
@@ -297,21 +323,32 @@ fn load_cover(dir: &Path, origin: &str, network: &network::ProxySettings) -> Opt
 }
 
 #[tauri::command]
-pub async fn bili_thumbnail(app: tauri::AppHandle, url: String, network: network::ProxySettings) -> Option<String> {
+pub async fn bili_thumbnail(app: AppHandle, url: String, network: network::ProxySettings) -> Option<String> {
     let origin = cover_url(&url)?;
     let dir = crate::app_data_dir(&app).join("bili-covers");
-    tauri::async_runtime::spawn_blocking(move || load_cover(&dir, &origin, &network))
+    tauri::async_runtime::spawn_blocking(move || load_cover(&dir, &origin, |url| {
+        bili::check(&app)?;
+        let proxy = network.resolve(&origin)?.unwrap_or_default();
+        let bytes = crate::thumbnail_bytes(&app, url, "https://www.bilibili.com/", Some(&proxy), true);
+        if bytes.is_none() { bili::check(&app)?; }
+        Ok(bytes)
+    }))
         .await.ok().flatten()
 }
 
 #[tauri::command]
-pub async fn bili_season_page(url: String, page: u32, network: network::ProxySettings, id: u64) -> Result<SeasonPage, String> {
+pub async fn bili_season_page(app: AppHandle, url: String, page: u32, network: network::ProxySettings, id: u64) -> Result<SeasonPage, String> {
     let season = Season::parse(&url).ok_or(INVALID)?;
+    bili::check(&app)?;
     let flag = preview::begin(id);
     tauri::async_runtime::spawn_blocking(move || {
+        use tauri::Manager;
+        let q = app.state::<crate::queue::Queue>();
+        let _guard = q.tools.read().unwrap();
         process::set_cancel(Some(flag.clone()));
-        let result = season.fetch(page, &network, flag);
+        let result = season.fetch(&app, page, &network, flag);
         process::set_cancel(None);
+        if !result.as_ref().is_err_and(|e| e == BILI_412) { bili::check(&app)?; }
         result
     }).await.map_err(|_| "合集读取失败，请重试。".to_string())?
 }
@@ -343,13 +380,54 @@ mod tests {
         let dir = std::env::temp_dir().join(crate::queue::unique_id());
         fs::create_dir_all(&dir).unwrap();
         let file = dir.join(format!("{:x}.img", Sha256::digest(url.as_bytes())));
-        let settings = network::ProxySettings { proxy_mode: network::Mode::Manual, proxy: "bad".into() };
         fs::write(&file,b"RIFF....WEBPdata").unwrap();
-        assert!(load_cover(&dir,url,&settings).unwrap().starts_with("data:image/webp;base64,"));
+        assert!(load_cover(&dir,url,|_| panic!("cache hit must not request a cover")).unwrap().starts_with("data:image/webp;base64,"));
         fs::write(&file,b"<html>not a thumbnail</html>").unwrap();
-        assert!(load_cover(&dir,url,&settings).is_none());
+        assert!(load_cover(&dir,url,|_| Err(BILI_412.into())).is_none());
         fs::remove_file(file).unwrap();
         fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn blocked_cover_does_not_fall_back_to_original() {
+        let url = "https://i0.hdslb.com/bfs/archive/cover.jpg";
+        let dir = std::env::temp_dir().join(crate::queue::unique_id());
+        let mut calls = Vec::new();
+        assert!(load_cover(&dir,url,|path| {
+            calls.push(path.to_string());
+            Err(BILI_412.into())
+        }).is_none());
+        assert_eq!(calls, [format!("{url}@240w_135h_1c.webp")]);
+        calls.clear();
+        assert!(load_cover(&dir,url,|path| {
+            calls.push(path.to_string());
+            Ok(None)
+        }).is_none());
+        assert_eq!(calls, [format!("{url}@240w_135h_1c.webp"),url.to_string()]);
+    }
+
+    #[test]
+    fn directory_blocks_on_http_or_top_level_412_only() {
+        for response in [
+            Err("curl: (22) The requested URL returned error: 412".into()),
+            Ok(json!({"code": -412}).to_string()),
+            Ok(json!({"code": "-412"}).to_string()),
+            Ok(json!({"code": 412}).to_string()),
+        ] {
+            let mut blocked = false;
+            assert_eq!(directory_response(response, || blocked = true).unwrap_err(), BILI_412);
+            assert!(blocked);
+        }
+        for response in [
+            Err("curl: (22) The requested URL returned error: 429".into()),
+            Err("curl: (28) Operation timed out after 412 milliseconds".into()),
+            Ok(json!({"code": -352}).to_string()),
+            Ok(json!({"code": 0,"data":{"total":412,"title":"HTTP 412","code":-412}}).to_string()),
+        ] {
+            let result = directory_response(response, || panic!("unexpected hold"));
+            assert_ne!(result.err().as_deref(),Some(BILI_412));
+        }
+        assert_eq!(directory_response(Err(BILI_412.into()), || panic!("duplicate hold")).unwrap_err(), BILI_412);
     }
 
     #[test]
@@ -450,7 +528,7 @@ mod tests {
             assert!(series.decode(&page,1,Some(&info)).is_err());
         }
         assert!(series.decode(&page,1,None).is_err());
-        assert!(series.decode(&page,1,Some(&json!({"code":-412}))).unwrap_err().contains("限制"));
+        assert_eq!(series.decode(&page,1,Some(&json!({"code":-412}))).unwrap_err(), BILI_412);
     }
 
     #[test]

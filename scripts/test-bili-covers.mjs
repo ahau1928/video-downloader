@@ -16,6 +16,7 @@ const server = await createServer({
 });
 try {
   const {biliImageUrl,requestCover} = await server.ssrLoadModule('/src/biliCovers.ts');
+  const {snapshot} = await server.ssrLoadModule('/src/store.ts');
   const legacy = 'http://i0.hdslb.com/bfs/archive/first.jpg';
   const first = 'https://i0.hdslb.com/bfs/archive/first.jpg';
   assert.equal(biliImageUrl(legacy),first);
@@ -43,6 +44,14 @@ try {
   await tick();
   assert.equal(seen.length,4,'never load a queued tile removed before it became active');
   assert.ok(!seen.some(url=>url.includes('hidden')));
+  snapshot.bili_guard.blocked = true;
+  requestCover(first,display);
+  requestCover(first.replace('first','blocked'),display);
+  assert.equal(received.length,3,'existing cached covers stay visible');
+  snapshot.bili_guard.blocked = false;
+  snapshot.bili_guard.rest_until = Date.now()/1000 + 600;
+  requestCover(first.replace('first','rest'),display);
+  assert.equal(seen.length,4,'no HTTP requests during breaks or 412 holds');
   console.log('Cover loading passed: legacy HTTPS upgrade, shared requests, bounded concurrency, cache and cancellation.');
 } finally {
   await server.close();

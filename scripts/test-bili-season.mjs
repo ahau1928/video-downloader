@@ -131,6 +131,38 @@ try {
     assert.equal(s.finished, 1);
   }, source);
 
+  for (const hold of ['rest','blocked','rest-then-412','cancel-rest']) await scenario(async (p,s) => {
+    const pending = deferred();
+    s.read = n => n === 2 ? pending.promise : page(n);
+    const adding = p.downloadAll();
+    await settle();
+    assert.deepEqual(s.trace, ['read1','add3','read2']);
+    const guard = store.snapshot.bili_guard;
+    if (hold === 'blocked') guard.blocked = true;
+    else guard.rest_until = Math.ceil(Date.now()/1000) + 60;
+    await settle();
+    assert.deepEqual(s.canceled, [s.pages[1].id]);
+    pending.resolve(page(2));
+    await adding;
+    assert.equal(p.waitingForRest.value,hold !== 'blocked');
+    assert.equal(p.adding.value,false,'other links can be pasted while Bilibili is held');
+    await p.visit(3);
+    await p.downloadAll();
+    assert.deepEqual(s.trace,['read1','add3','read2']);
+    if (hold === 'rest-then-412') guard.blocked = true;
+    if (hold === 'cancel-rest') p.stop();
+    guard.rest_until = 0;
+    guard.blocked = false;
+    await settle();
+    if (hold !== 'rest') {
+      assert.deepEqual(s.trace,['read1','add3','read2'],'412 and manual stops must not retry');
+      await p.downloadAll();
+    }
+    assert.deepEqual(s.trace,['read1','add3','read2','read2','add2','read3','add1']);
+    s.checkQueue(unique,true);
+    assert.equal(s.finished,1);
+  }, series);
+
   // An entire 1,000-entry series still starts with one page and alternates
   // directory reads with queue commits, including the short final page.
   const longSeries = Array.from({length:1000}, (_, i) => ({

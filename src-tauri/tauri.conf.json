@@ -1,8 +1,16 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "视频下载器",
-  "version": "0.6.8",
+  "version": "0.6.11",
   "identifier": "com.jasonpan.video-downloader",
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDZDQjExNThGMEYwQThERkQKUldUOWpRb1BqeFd4Yk5NTUI4VzE0Q00wMUx4ODJZcnRsbXJrVGpIMDBoYTBMRGpyWS9pb08zei8K",
+      "requireSignedVersion": true,
+      "endpoints": ["https://github.com/ahau1928/video-downloader/releases/latest/download/latest.json"],
+      "windows": { "installMode": "passive" }
+    }
+  },
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://127.0.0.1:1420",

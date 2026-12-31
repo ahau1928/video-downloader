@@ -25,13 +25,14 @@ thread_local! { static CANCEL: std::cell::RefCell<Option<Arc<AtomicBool>>> = con
 pub fn set_cancel(flag: Option<Arc<AtomicBool>>) { CANCEL.with(|v| *v.borrow_mut() = flag); }
 pub fn cancelled() -> bool { CANCEL.with(|v| v.borrow().as_ref().map(|f| f.load(Ordering::Relaxed)).unwrap_or(false)) }
 pub fn run(program: &Path, args: Vec<OsString>, timeout: Duration, line: impl FnMut(&str)) -> Result<ProcessOutput, String> {
-    run_with_input(program, args, timeout, None, line)
+    run_with_input(program, args, timeout, None, None, line)
 }
 pub fn run_with_input(
     program: &Path, args: Vec<OsString>, timeout: Duration, input: Option<Arc<[u8]>>,
-    mut line: impl FnMut(&str),
+    bili: Option<&tauri::AppHandle>, mut line: impl FnMut(&str),
 ) -> Result<ProcessOutput, String> {
     if cancelled() { return Err("任务已取消".into()); }
+    if let Some(app) = bili { crate::queue::bili::check(app)?; }
     let json_output = args.iter().any(|a| a == "-J" || a == "--simulate");
     let mut oversized = false;
     let mut child=hidden_command(program).args(args).stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e|format!("无法启动 {}：{e}",program.display()))?;
@@ -49,10 +50,20 @@ pub fn run_with_input(
     }
     drop(tx);
     let start=Instant::now();let mut stdout=String::new();let mut stderr=String::new();let mut forced=None;
+    let mut last_guard_check = start;
     loop {
+        let mut stop = None;
         match rx.recv_timeout(Duration::from_millis(80)) {
             Ok((err, text)) => {
-                line(text.trim_end());
+                // Stop at the first HTTP denial, including a warning before
+                // yt-dlp exits. Stdout can contain arbitrary titles and JSON.
+                if let Some(app) = bili {
+                    if forced.is_none() && err && crate::is_bili_412(&text) {
+                        crate::queue::bili::block(app);
+                        stop = Some(crate::BILI_412);
+                    }
+                }
+                if forced.is_none() && stop.is_none() { line(text.trim_end()); }
                 if json_output && !err {
                     // A JSON document must arrive intact. Only rolling logs may discard old lines.
                     if stdout.len() + text.len() > 32 * 1024 * 1024 { oversized = true; }
@@ -70,8 +81,16 @@ pub fn run_with_input(
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected)=>break,
             Err(_)=>{}
         }
-        if forced.is_none() && (cancelled() || start.elapsed()>timeout) {
-            forced=Some(if cancelled(){"任务已取消"}else{"操作超时，请检查网络或代理后重试"});
+        // Non-queue processes (previews, directories and covers) have their
+        // own cancellation flags. Observe a sibling's block as well.
+        if let Some(app) = bili {
+            if forced.is_none() && stop.is_none() && last_guard_check.elapsed() >= Duration::from_millis(250) {
+                last_guard_check = Instant::now();
+                if crate::queue::bili::blocked(app) { stop = Some("B 站请求已暂停"); }
+            }
+        }
+        if forced.is_none() && (stop.is_some() || cancelled() || start.elapsed()>timeout) {
+            forced=Some(stop.unwrap_or_else(|| if cancelled(){"任务已取消"}else{"操作超时，请检查网络或代理后重试"}));
             #[cfg(windows)] {let _=hidden_command(Path::new("taskkill.exe")).args(["/PID",&child.id().to_string(),"/T","/F"]).output();}
             let _=child.kill();
         }
@@ -79,7 +98,7 @@ pub fn run_with_input(
     let status=child.wait().map_err(|e|e.to_string())?;for r in readers{let _=r.join();}
     if let Some(writer) = writer {
         let sent = writer.join();
-        if status.success() && !matches!(sent, Ok(Ok(()))) {
+        if forced.is_none() && status.success() && !matches!(sent, Ok(Ok(()))) {
             return Err("无法传入视频信息".into());
         }
     }

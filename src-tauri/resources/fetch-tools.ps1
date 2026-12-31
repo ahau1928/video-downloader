@@ -33,9 +33,29 @@ function GetRelease([string]$repo){
 }
 function Asset($release,[string]$name){$a=$release.assets | Where-Object name -eq $name | Select-Object -First 1;if(!$a){throw "Missing release asset: $name"};return $a}
 function Digest($asset){if($asset.digest -match '^sha256:([a-fA-F0-9]{64})$'){return $Matches[1]};throw "Release does not publish a SHA256 digest: $($asset.name)"}
+function Get-ToolVersion([string]$Tool, [string]$Text) {
+    # The upstream release formats differ. Unknown builds (git, nightlies,
+    # preview suffixes) are never implicitly replaced by a stable release.
+    $pattern = switch ($Tool) {
+        'deno'   { '^v?(\d+\.\d+\.\d+)$' }
+        'yt-dlp' { '^(\d{4}\.\d{1,2}\.\d{1,2}(?:\.\d+)?)$' }
+        'ffmpeg' { '^(\d+\.\d+(?:\.\d+)?)$' }
+        default  { return $null }
+    }
+    if ($Text -cnotmatch $pattern) { return $null }
+    $parts = $Matches[1].Split('.')
+    while ($parts.Length -lt 4) { $parts += '0' }
+    try { return [version]($parts -join '.') } catch { return $null }
+}
+function Get-ToolChange([string]$Tool, [string]$Current, [string]$Release) {
+    $old = Get-ToolVersion $Tool $Current
+    $new = Get-ToolVersion $Tool $Release
+    $comparable = ($null -ne $new -and (!$Current -or $null -ne $old))
+    return [pscustomobject]@{comparable=$comparable;available=($comparable -and (!$Current -or $new -gt $old))}
+}
 $activeFile=Join-Path $root 'active.json'
 $active=@{}
-if(Test-Path -LiteralPath $activeFile){$old=Get-Content -LiteralPath $activeFile -Raw | ConvertFrom-Json;foreach($p in $old.PSObject.Properties){$active[$p.Name]=$p.Value}}
+if(Test-Path -LiteralPath $activeFile){$old=Get-Content -LiteralPath $activeFile -Raw -Encoding UTF8 | ConvertFrom-Json;foreach($p in $old.PSObject.Properties){$active[$p.Name]=$p.Value}}
 $results=@()
 foreach($tool in @('yt-dlp','ffmpeg','deno')){
     if($Only -ne 'all' -and $Only -ne $tool){continue}
@@ -55,8 +75,9 @@ foreach($tool in @('yt-dlp','ffmpeg','deno')){
         $expected=Digest $asset
     }
     $current=if($active.ContainsKey($tool)){$active[$tool].version}else{''}
-    $result=[ordered]@{name=$tool;version=$version;current=$current;updated=$false;available=($current -ne $version)}
-    if(!$CheckOnly -and $current -ne $version){
+    $change=Get-ToolChange $tool $current $version
+    $result=[ordered]@{name=$tool;version=$version;current=$current;updated=$false;available=$change.available;comparable=$change.comparable}
+    if(!$CheckOnly -and $change.available){
         $safeVersion=$version -replace '[^a-zA-Z0-9._-]','_'
         $dirName="$tool-$safeVersion-$([guid]::NewGuid().ToString('N').Substring(0,8))"
         $stage=Join-Path $root $dirName
@@ -68,7 +89,7 @@ foreach($tool in @('yt-dlp','ffmpeg','deno')){
         CheckHash $download $expected
         if($tool -eq 'yt-dlp'){
             Expand-Archive -LiteralPath $download -DestinationPath $stage -Force
-            if(!(Test-Path -LiteralPath (Join-Path $stage '_internal') -PathType Container)){throw 'Missing yt-dlp runtime'}
+            if(!(Test-Path -LiteralPath (Join-Path $stage '_internal/base_library.zip') -PathType Leaf)){throw 'Missing yt-dlp runtime'}
         }else{
             Expand-Archive -LiteralPath $download -DestinationPath (Join-Path $stage 'unpacked') -Force
             $names=if($tool -eq 'ffmpeg'){@('ffmpeg.exe','ffprobe.exe')}else{@('deno.exe')}
@@ -84,7 +105,13 @@ foreach($tool in @('yt-dlp','ffmpeg','deno')){
         $arg=if($tool -eq 'ffmpeg'){'-version'}else{'--version'}
         $versionOutput=& (Join-Path $stage "$exeName.exe") $arg 2>&1
         if($LASTEXITCODE -ne 0){throw "New $tool failed to start"}
-        if($tool -eq 'ffmpeg'){& (Join-Path $stage 'ffprobe.exe') -version 2>&1 | Out-Null;if($LASTEXITCODE -ne 0){throw 'New ffprobe failed to start'}}
+        if($tool -eq 'ffmpeg'){
+            $probeOutput=& (Join-Path $stage 'ffprobe.exe') -version 2>&1
+            if($LASTEXITCODE -ne 0){throw 'New ffprobe failed to start'}
+            $encoder=([string]($versionOutput | Select-Object -First 1) -split '\s+')[2]
+            $probe=([string]($probeOutput | Select-Object -First 1) -split '\s+')[2]
+            if(!$encoder -or $encoder -cne $probe){throw 'Mismatched FFmpeg and FFprobe builds'}
+        }
         $active[$tool]=[ordered]@{version=$version;directory=$dirName;source=$url;sha256=$expected;display=($versionOutput | Select-Object -First 1).ToString()}
         $result.updated=$true
     }

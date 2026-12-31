@@ -1,5 +1,5 @@
 import { computed, onBeforeUnmount, reactive, ref, shallowRef, watch } from 'vue';
-import { command, notify, proxySettings, ready, snapshot } from './store';
+import { biliHeld, command, notify, proxySettings, ready, snapshot } from './store';
 import type { Settings } from './types';
 
 export interface SeasonItem {
@@ -42,6 +42,8 @@ export function useBiliSeason(url: string, plan: () => Settings, done: () => voi
   const processed = ref(0);
   const submitted = new Set<string>();
   let savedPlan: Settings | undefined;
+  const waitingForRest = ref(false);
+  let addingAll = false;
   let pending: number | undefined;
   let disposed = false;
 
@@ -51,11 +53,29 @@ export function useBiliSeason(url: string, plan: () => Settings, done: () => voi
     loading.value = 0;
   }
   function stop() {
+    waitingForRest.value = false;
     stopped.value = true;
     cancelRead();
   }
 
+  watch([biliHeld, () => snapshot.bili_guard.blocked], ([held,blocked]) => {
+    if (!held) return;
+    if (blocked) waitingForRest.value = false;
+    if (addingAll && !stopped.value) {
+      // Resume only an explicit "download all" interrupted by a timed break.
+      // A 412 always leaves the rest of the catalog for a manual continuation.
+      stop();
+      waitingForRest.value = !blocked;
+    } else if (pending !== undefined) stop();
+  }, {flush:'sync'});
+  watch([biliHeld, adding], ([held, busy]) => {
+    if (held || busy || disposed || !waitingForRest.value) return;
+    waitingForRest.value = false;
+    if (nextPage.value <= pageCount.value) void downloadAll();
+  });
+
   async function read(page: number) {
+    if (biliHeld.value) return;
     const hit = pages.get(page);
     if (hit) return hit;
     const id = --requestId;
@@ -85,7 +105,7 @@ export function useBiliSeason(url: string, plan: () => Settings, done: () => voi
   }
 
   async function visit(page: number) {
-    if (!ready.value || loading.value || adding.value || disposed) return;
+    if (!ready.value || biliHeld.value || loading.value || adding.value || disposed) return;
     stopped.value = false;
     error.value = '';
     const data = await read(page);
@@ -121,7 +141,8 @@ export function useBiliSeason(url: string, plan: () => Settings, done: () => voi
   }
 
   async function downloadAll() {
-    if (!first.value || adding.value || loading.value) return;
+    if (biliHeld.value || !first.value || adding.value || loading.value) return;
+    addingAll = true;
     adding.value = true;
     stopped.value = false;
     error.value = '';
@@ -146,11 +167,11 @@ export function useBiliSeason(url: string, plan: () => Settings, done: () => voi
         error.value = String(e);
         if (nextPage.value === 1) savedPlan = undefined;
       }
-    } finally { adding.value = false; }
+    } finally { addingAll = false; adding.value = false; }
   }
 
   async function downloadSelected(start: boolean) {
-    if (!picked.size || loading.value || adding.value || disposed) return;
+    if ((start && biliHeld.value) || !picked.size || loading.value || adding.value || disposed) return;
     adding.value = true;
     error.value = '';
     const rows = [...picked.values()].sort((a,b) => a.position - b.position);
@@ -170,6 +191,6 @@ export function useBiliSeason(url: string, plan: () => Settings, done: () => voi
   }
 
   onBeforeUnmount(() => { disposed = true; cancelRead(); });
-  return { first, current, pageCount, loading, error, adding, stopped, picked, nextPage,
+  return { first, current, pageCount, loading, error, adding, stopped, waitingForRest, picked, nextPage,
     added, processed, visit, cancelRead, stop, downloadAll, downloadSelected };
 }

@@ -9,7 +9,9 @@ import { audioFor, orderedVideos, canMp4, hasAudio, codecLabel, sizeLabel, group
 import { settings, command, showError, addTasks, desktop, ready, chooseDirectory, saveSettings, activePage, openSettings, youtube, snapshot, heldByYouTube, youtubeGrantChanged } from '../store';
 import { useVerification } from '../useVerification';
 import { usePreview } from '../usePreview';
-import { isBiliSeason, linkKey, parseLinks } from '../links';
+import { isBiliLink, isBiliSeason, linkKey, parseLinks } from '../links';
+import { biliHeld } from '../store';
+import BiliGuard from './BiliGuard.vue';
 import BiliSeason from './BiliSeason.vue';
 
 const batch = ref(false);
@@ -25,7 +27,7 @@ const audioLanguage = ref('');
 const quality = ref(settings.quality_height);
 const mode = ref(settings.output_mode);
 const changedStream = ref(false);
-const { url, valid, season, held, metadata, probing, detailsLoading, cached, probeError, analyze, pasteUrl, stop, previewId } =
+const { url, valid, season, held, biliOnHold, metadata, probing, detailsLoading, cached, probeError, analyze, pasteUrl, stop, previewId } =
   usePreview(details => {
     if (!details) { changedStream.value = false; selectAuto(); }
     else if (!changedStream.value) selectAuto();
@@ -49,15 +51,16 @@ watch(mode, (v, old) => {
 });
 const parsed = computed(() => parseLinks(links.value));
 const batchSeason = computed(() => parsed.value.valid.find(isBiliSeason));
+const batchHeld = computed(() => biliHeld.value && parsed.value.valid.some(isBiliLink));
 function readBatchSeason() {
   const source = batchSeason.value;
-  if (!source || parsed.value.valid.length !== 1 || adding.value) return;
+  if (!source || parsed.value.valid.length !== 1 || adding.value || biliHeld.value) return;
   closeBatch();
   links.value = '';
   pasteUrl(source);
 }
 function submitInput() {
-  if (adding.value || held.value) return;
+  if (adding.value || held.value || biliOnHold.value) return;
   if (season.value) {
     if (!seasonPanel.value?.loading) seasonPanel.value?.primary();
   } else if (metadata.value) void add(true);
@@ -181,7 +184,7 @@ async function downloadVerified() {
 }
 async function add(start: boolean, multi = false) {
   if (multi ? batchSeason.value : season.value) return;
-  if (adding.value || !ready.value || (!multi && (!valid.value || (start && held.value)))) return;
+  if (adding.value || !ready.value || (!multi && (!valid.value || (start && (held.value || biliOnHold.value))))) return;
   const sources = multi ? parsed.value.valid : [url.value.trim()];
   if (!sources.length) return;
   adding.value = true;
@@ -221,6 +224,9 @@ async function importTxt() {
           <button v-if="!url.trim()" class="button primary" :disabled="adding" @click="paste">
             <ClipboardPaste :size="17"/>粘贴链接
           </button>
+          <button v-else-if="biliOnHold" class="button primary" disabled>
+            <Clock3 :size="16"/>{{ snapshot.bili_guard.blocked ? 'B 站已暂停' : 'B 站休息中' }}
+          </button>
           <button v-else-if="season" class="button primary" :disabled="!ready || !seasonPanel" @click="seasonPanel?.primary()">
             <LoaderCircle v-if="seasonPanel?.loading || seasonPanel?.adding" class="spin" :size="16"/>
             <ArrowDownToLine v-else :size="17"/>{{ seasonPanel?.label || '读取合集' }}
@@ -244,10 +250,12 @@ async function importTxt() {
         <button class="button batch-button" :disabled="adding" @click="showBatch()"><ListPlus :size="19"/>批量添加</button>
       </div>
       <p v-if="url.trim() && !valid" role="alert" class="link-hint"><TriangleAlert :size="15"/>请输入完整的 http 或 https 视频链接</p>
+      <p v-else-if="biliOnHold" class="link-hint">B 站暂缓解析，可继续添加其他网站的链接</p>
       <p v-else-if="season" class="link-hint">已识别 B 站合集，可下载全部或跨页选择视频</p>
       <p v-else class="link-hint">支持 YouTube、哔哩哔哩（含合集）、Vimeo 等网站</p>
     </div>
 
+    <BiliGuard v-if="biliHeld"/>
     <div v-if="holding" class="youtube-hold" role="status" aria-live="polite">
       <component :is="isRateLimit ? Clock3 : ShieldCheck" :size="19"/>
       <div class="hold-copy">
@@ -405,10 +413,11 @@ async function importTxt() {
         {{ mode === 'subtitles' ? '仅字幕 SRT' : mode === 'original' ? '保留原始画质' : mode === 'audio' ? '仅音频 MP3' : 'H.264 MP4' }}
         <p class="break" v-if="settings.output_dir">{{ settings.output_dir }}</p>
       </div>
+      <p v-if="batchHeld" class="fine">{{ batchSeason ? 'B 站目录读取已暂停，请恢复后再添加。' : 'B 站任务会在队列中等待恢复，其他网站不受影响。' }}</p>
       <template v-if="batchSeason">
         <p v-if="parsed.valid.length > 1" class="fine error-text">请单独粘贴一个 B 站合集链接，以便选择视频或下载全部。</p>
         <footer v-else class="modal-actions">
-          <button class="button primary" :disabled="!ready || adding" @click="readBatchSeason">读取合集</button>
+          <button class="button primary" :disabled="!ready || adding || batchHeld" @click="readBatchSeason">读取合集</button>
         </footer>
       </template>
       <footer v-else class="modal-actions">

@@ -27,9 +27,9 @@ pub async fn preview_details(app:AppHandle,id:u64)->Result<ProbeResult,String> {
         let q=app.state::<queue::Queue>();let _guard=q.tools.read().unwrap();
         // Run independent optional requests in parallel, with the same cancellation flag.
         let thumbnail=result.thumbnail.clone();let referer=result.webpage_url.clone();
-        let thumb_flag=flag.clone();let thumb_proxy=proxy.clone();
+        let thumb_flag=flag.clone();let thumb_proxy=proxy.clone();let thumb_app=app.clone();
         let thumb=thread::spawn(move||{process::set_cancel(Some(thumb_flag));
-            let data=thumbnail.as_deref().and_then(|url|fetch_thumbnail_data_url_proxy(url,&referer,thumb_proxy.as_deref()));
+            let data=thumbnail.as_deref().and_then(|url|fetch_thumbnail_data_url_proxy(&thumb_app,url,&referer,thumb_proxy.as_deref()));
             process::set_cancel(None);data});
         if result.extractor.to_ascii_lowercase().contains("vimeo") {
             audio_probe::enrich(&app,&json,&mut result.formats,proxy.as_deref());

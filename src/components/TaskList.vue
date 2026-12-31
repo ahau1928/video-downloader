@@ -2,7 +2,7 @@
 import { vDialog } from '../dialog';
 import {computed,ref,watch,nextTick} from 'vue';
 import {FolderOpen,X,Pause,Play,CheckCircle2,CircleAlert,Trash2,RefreshCw,Search,Layers} from '@lucide/vue';
-import {snapshot,action,label,openFolder,command,showError,notify,ready,openSettings} from '../store';
+import {snapshot,biliBlocked,heldByBili,action,label,openFolder,command,showError,notify,ready,openSettings} from '../store';
 import {codecLabel} from '../formats';
 import {seasonNumber} from '../useBiliSeason';
 import VideoThumbnail from './VideoThumbnail.vue';
@@ -23,7 +23,7 @@ async function toggleSearch() {
 }
 const inProgress = (t: Task) => ['running','pausing','paused'].includes(t.status);
 const active = (t: Task) => inProgress(t) || ['queued','waiting','interrupted','awaiting_name'].includes(t.status);
-const waiting = computed(() => tasks.value.filter(t => ['waiting','interrupted'].includes(t.status)).length);
+const waiting = computed(() => tasks.value.filter(t => ['waiting','interrupted'].includes(t.status) && !biliBlocked(t)).length);
 const filters = computed(() => [
   { id: 'all', name: '全部任务', count: tasks.value.length },
   { id: 'active', name: '进行中', count: tasks.value.filter(active).length },
@@ -73,7 +73,12 @@ function meta(t:Task){
  const f=t.metadata?.formats.find(f=>f.format_id===t.video_format_id);
  return [t.metadata?.extractor,t.output?.container.toUpperCase()||({original:'原始画质',compatible:'H.264 MP4',audio:'MP3'} as Record<string,string>)[t.settings.output_mode],t.settings.output_mode==='audio'?'':f?.height?`${f.height}p`:t.settings.quality_height?`不超过 ${t.settings.quality_height}p`:'自动画质',t.output?.selected_vcodec?codecLabel(t.output.selected_vcodec):f?codecLabel(f.vcodec):''].filter(Boolean).join(' · ')
 }
-async function retryAll(){for(const t of tasks.value.filter(t=>t.status==='error'))await action(t.id,'retry')}
+const retryable = computed(() => tasks.value.some(t => t.status === 'error' && !heldByBili(t)));
+async function retryAll() {
+  for (const task of tasks.value) {
+    if (task.status === 'error' && !heldByBili(task)) await action(task.id,'retry');
+  }
+}
 async function clearList(){try{const count=await command<number>('clear_tasks',{kind:props.kind});notify(`已清除 ${count} 条记录，文件已保留`,props.kind);clearing.value=false}catch(e){showError(e)}}
 async function resolveName(choice:string){if(!conflict.value||busy.value)return;busy.value=true;try{await command('task_action',{id:conflict.value.id,action:choice});conflictId.value=null}catch(e){showError(e)}finally{busy.value=false}}
 function remove(t:Task){if(['running','pausing'].includes(t.status))removeId.value=t.id;else void action(t.id,'remove')}
@@ -94,7 +99,7 @@ async function cancelAndRemove(){if(!removeId.value)return;busy.value=true;const
     <div class="inline queue-buttons">
       <button class="icon-button" title="搜索任务" aria-label="搜索任务" v-if="tasks.length" :aria-expanded="searching"
         @click="toggleSearch"><Search :size="17"/></button>
-      <button class="button quiet" v-if="failed" @click="retryAll"><RefreshCw :size="14"/>重试失败</button>
+      <button class="button quiet" v-if="failed" :disabled="!retryable" @click="retryAll"><RefreshCw :size="14"/>重试失败</button>
       <button class="button quiet" :disabled="!clearable" @click="clearing = true" title="只清除已结束的记录">
         <Trash2 :size="15"/>清除记录
       </button>
@@ -129,10 +134,10 @@ async function cancelAndRemove(){if(!removeId.value)return;busy.value=true;const
         <span>{{meta(task)}}</span>
       </div>
       <div class="task-progress">
-        <div :class="['stage',task.status]">
+        <div :class="['stage',task.status,{'bili-pending':task.status==='queued' && heldByBili(task)}]">
           <button v-if="task.status==='error'" class="status-label" @click="detailId=task.id"><CircleAlert :size="15"/>{{ label(task) }}</button>
           <span v-else class="status-label">
-            <Pause v-if="task.status==='paused'" :size="14"/>
+            <Pause v-if="task.status==='paused' || (task.status==='queued' && heldByBili(task))" :size="14"/>
             <CheckCircle2 v-if="task.status==='done'" :size="15"/>{{label(task)}}
           </span>
           <span v-if="inProgress(task)">{{Math.round(task.percent)}}%</span>
@@ -144,8 +149,8 @@ async function cancelAndRemove(){if(!removeId.value)return;busy.value=true;const
       <div class="row-actions">
         <button v-if="task.status==='awaiting_name'" class="button quiet" @click="conflictId=task.id">选择文件名</button>
         <button v-else class="button quiet" @click="detailId=task.id">详情</button>
-        <button v-if="['error','cancelled','interrupted'].includes(task.status)" class="button quiet" @click="action(task.id,'retry')">{{task.subtitle_pending ? '重试字幕' : task.downloaded ? '重试转码' : '重试'}}</button>
-        <button v-if="task.status==='waiting'" class="icon-button" title="开始此任务" aria-label="开始此任务" :disabled="snapshot.paused" @click="action(task.id,'start')"><Play :size="16"/></button>
+        <button v-if="['error','cancelled','interrupted'].includes(task.status)" class="button quiet" :disabled="heldByBili(task)" @click="action(task.id,'retry')">{{task.subtitle_pending ? '重试字幕' : task.downloaded ? '重试转码' : '重试'}}</button>
+        <button v-if="task.status==='waiting'" class="icon-button" title="开始此任务" aria-label="开始此任务" :disabled="snapshot.paused || biliBlocked(task)" @click="action(task.id,'start')"><Play :size="16"/></button>
         <button v-if="task.status==='done' && task.output" class="icon-button" title="打开文件夹" aria-label="打开文件夹" @click="openFolder(task.output!.output_path)"><FolderOpen :size="17"/></button>
         <button class="icon-button remove-task" :aria-label="'移除任务 ' + taskTitle(task)" title="移除记录，保留文件" @click="remove(task)"><X :size="16"/></button>
       </div>
@@ -158,7 +163,7 @@ async function cancelAndRemove(){if(!removeId.value)return;busy.value=true;const
     <span v-else>同时转码 1 项</span>
   </footer>
 </section>
-<div v-dialog class="modal-backdrop" v-if="selected" @click.self="detailId=null" @keydown.esc="detailId=null"><section class="modal detail" role="dialog" aria-modal="true" aria-label="任务详情"><header><h2>任务详情</h2><button class="icon-button" aria-label="关闭" @click="detailId=null"><X :size="20"/></button></header><h3>{{taskTitle(selected)}}</h3><p v-if="selected.season" class="muted break">合集目录　{{selected.settings.output_dir}}</p><p class="muted break">{{selected.source}}</p><dl><dt>状态</dt><dd>{{label(selected)}}</dd><dt>创建时间</dt><dd>{{new Date(selected.created*1000).toLocaleString()}}</dd><dt>源文件</dt><dd>{{selected.settings.keep_source?'保留':'成功转码后删除'}}</dd><dt>保存目录</dt><dd class="break">{{selected.kind==='transcode'?(selected.settings.batch_output_dir||'原文件所在目录'):selected.settings.output_dir}}</dd><dt v-if="selected.output">输出文件</dt><dd v-if="selected.output" class="break">{{selected.output.output_path}}</dd></dl><div v-if="selected.error" class="alert error break">{{selected.error}}</div><details v-if="selected.output||selected.downloaded"><summary>查看处理日志</summary><pre>{{selected.output?.log||selected.downloaded?.log}}</pre></details><footer class="modal-actions"><button v-if="selected.output||selected.downloaded" class="button" @click="openFolder((selected.output||selected.downloaded)!.output_path)">打开文件夹</button><button v-if="['running','pausing','paused','queued','waiting'].includes(selected.status)" class="button" @click="action(selected.id,'cancel')">取消任务</button><button v-else class="button" @click="action(selected.id,'remove');detailId=null">移除记录</button><button class="button primary" v-if="['error','cancelled','interrupted'].includes(selected.status)" @click="action(selected.id,'retry');detailId=null">{{selected.subtitle_pending?'仅重试字幕':selected.downloaded?'仅重试转码':'重试任务'}}</button></footer><p class="fine">移除记录不会删除已下载文件。</p></section></div>
+<div v-dialog class="modal-backdrop" v-if="selected" @click.self="detailId=null" @keydown.esc="detailId=null"><section class="modal detail" role="dialog" aria-modal="true" aria-label="任务详情"><header><h2>任务详情</h2><button class="icon-button" aria-label="关闭" @click="detailId=null"><X :size="20"/></button></header><h3>{{taskTitle(selected)}}</h3><p v-if="selected.season" class="muted break">合集目录　{{selected.settings.output_dir}}</p><p class="muted break">{{selected.source}}</p><dl><dt>状态</dt><dd>{{label(selected)}}</dd><dt>创建时间</dt><dd>{{new Date(selected.created*1000).toLocaleString()}}</dd><dt>源文件</dt><dd>{{selected.settings.keep_source?'保留':'成功转码后删除'}}</dd><dt>保存目录</dt><dd class="break">{{selected.kind==='transcode'?(selected.settings.batch_output_dir||'原文件所在目录'):selected.settings.output_dir}}</dd><dt v-if="selected.output">输出文件</dt><dd v-if="selected.output" class="break">{{selected.output.output_path}}</dd></dl><div v-if="selected.error" class="alert error break">{{selected.error}}</div><details v-if="selected.output||selected.downloaded"><summary>查看处理日志</summary><pre>{{selected.output?.log||selected.downloaded?.log}}</pre></details><footer class="modal-actions"><button v-if="selected.output||selected.downloaded" class="button" @click="openFolder((selected.output||selected.downloaded)!.output_path)">打开文件夹</button><button v-if="['running','pausing','paused','queued','waiting'].includes(selected.status)" class="button" @click="action(selected.id,'cancel')">取消任务</button><button v-else class="button" @click="action(selected.id,'remove');detailId=null">移除记录</button><button class="button primary" v-if="['error','cancelled','interrupted'].includes(selected.status)" :disabled="heldByBili(selected)" @click="action(selected.id,'retry');detailId=null">{{selected.subtitle_pending?'仅重试字幕':selected.downloaded?'仅重试转码':'重试任务'}}</button></footer><p class="fine">移除记录不会删除已下载文件。</p></section></div>
 <div v-if="conflict?.name_conflict" v-dialog class="modal-backdrop"><section class="modal" role="dialog" aria-modal="true" aria-label="文件名重复"><h2>已有同名视频</h2><p class="muted">原文件会保留。是否为这次下载添加分辨率后缀（按设置附带编码）？</p><p class="fine break">已有文件：{{conflict.name_conflict.existing}}</p><div class="output-plan break">建议名称：{{conflict.name_conflict.suggested.split(/[\\/]/).pop()}}</div><footer class="modal-actions"><button class="button quiet" :disabled="busy" @click="resolveName('cancel')">取消下载</button><button class="button" :disabled="busy" @click="resolveName('name_number')">不加后缀，自动编号</button><button class="button primary" :disabled="busy" @click="resolveName('name_suffix')">添加后缀并继续</button></footer></section></div>
 <div v-if="clearing" v-dialog class="modal-backdrop" @click.self="clearing=false" @keydown.esc="clearing=false"><section class="modal" role="dialog" aria-modal="true" aria-label="清除列表"><h2>清除已结束的任务记录？</h2><p>将清除 {{clearable}} 条已完成、失败或取消的记录。保留下载文件及尚未结束的任务。</p><footer class="modal-actions"><button class="button" @click="clearing=false">返回</button><button class="button primary" @click="clearList">清除记录</button></footer></section></div>
 <div v-if="removeId" v-dialog class="modal-backdrop" @keydown.esc="removeId=null"><section class="modal" role="dialog" aria-modal="true" aria-label="取消并移除任务"><h2>取消并移除正在运行的任务？</h2><p>已下载的文件不会删除。</p><footer class="modal-actions"><button class="button" :disabled="busy" @click="removeId=null">返回</button><button class="button primary" :disabled="busy" @click="cancelAndRemove">取消并移除</button></footer></section></div>

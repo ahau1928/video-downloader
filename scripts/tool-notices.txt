@@ -1,0 +1,22 @@
+Video Downloader - bundled independent command-line tools
+
+yt-dlp {yt-dlp} (official Windows x64 yt-dlp_win.zip including _internal)
+Source and release: https://github.com/yt-dlp/yt-dlp/releases/tag/{yt-dlp}
+Project license: https://github.com/yt-dlp/yt-dlp/blob/{yt-dlp}/LICENSE
+See upstream licensing notes for the bundled third-party Python libraries.
+The official yt-dlp package includes its EJS challenge solver.
+EJS source/license: https://github.com/yt-dlp/ejs
+
+FFmpeg and FFprobe {ffmpeg}, Windows essentials build by Gyan Doshi
+Build source: https://www.gyan.dev/ffmpeg/builds/
+FFmpeg source: https://github.com/FFmpeg/FFmpeg/tree/n{ffmpeg}
+Build includes libx264 and is distributed under GPLv3. See LICENSE-FFmpeg.txt.
+Build configuration and included libraries are available from ffmpeg.exe -buildconf.
+
+Deno {deno} (official Windows x86_64 executable)
+Source and release: https://github.com/denoland/deno/releases/tag/v{deno}
+The MIT-licensed project includes third-party components (V8 and Rust crates).
+Upstream license: https://github.com/denoland/deno/blob/v{deno}/LICENSE.md
+
+Exact download sources and SHA256 checksums: bundled-tools.json and checksums.json.
+These programs run as separate processes and retain their upstream licenses.

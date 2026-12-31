@@ -1,23 +1,23 @@
 {
-  "deno": {
-    "version": "v2.9.6",
-    "directory": "deno-v2.9.6-1f1fbd9b",
-    "source": "https://github.com/denoland/deno/releases/download/v2.9.6/deno-x86_64-pc-windows-msvc.zip",
-    "sha256": "15e5300b0ba3c3695a7621d90160a746ec9e710228cee639afa9d580f6e3cd11",
-    "display": "deno 2.9.6 (stable, release, x86_64-pc-windows-msvc)"
-  },
-  "yt-dlp": {
-    "version": "2026.08.19",
-    "directory": "yt-dlp-2026.08.19-win64",
-    "source": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.08.19/yt-dlp_win.zip",
-    "sha256": "30b4c14aafab6082becff7881e41b76df46dc43ea7633479410a91e29da492bf",
-    "display": "2026.08.19"
-  },
-  "ffmpeg": {
-    "version": "9.0.1",
-    "directory": "ffmpeg-9.0.1-ab8560f0",
-    "source": "https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.0.1-essentials_build.zip",
-    "sha256": "fec81ae03971d9dd4be3ebe02e263bd2ec1d789483f931bdba5f5715e65da2e9",
-    "display": "ffmpeg version 9.0.1-essentials_build-www.gyan.dev Copyright (c) 2000-2026 the FFmpeg developers"
-  }
+    "deno":  {
+                 "version":  "v2.9.10",
+                 "directory":  "@bundled",
+                 "source":  "https://github.com/denoland/deno/releases/download/v2.9.10/deno-x86_64-pc-windows-msvc.zip",
+                 "sha256":  "a450f28de01bcad49005eb4a1963883e871c19a0a1f642292882e5d079f3482d",
+                 "display":  "deno 2.9.10 (stable, release, x86_64-pc-windows-msvc)"
+             },
+    "yt-dlp":  {
+                   "version":  "2026.12.12",
+                   "directory":  "@bundled",
+                   "source":  "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp_win.zip",
+                   "sha256":  "838224680e56894d2873fad6441c29a6f52641d96f7ecfd03dd3c799be53a9d7",
+                   "display":  "2026.12.12"
+               },
+    "ffmpeg":  {
+                   "version":  "9.1",
+                   "directory":  "@bundled",
+                   "source":  "https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.1-essentials_build.zip",
+                   "sha256":  "b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd",
+                   "display":  "ffmpeg version 9.1-essentials_build-www.gyan.dev Copyright (c) 2000-2026 the FFmpeg developers"
+               }
 }

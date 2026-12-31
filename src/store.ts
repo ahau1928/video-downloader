@@ -2,7 +2,7 @@ import { computed, reactive, ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { Metadata, Settings, Snapshot, Task } from "./types";
-import { isYouTubeLink } from './links';
+import { isBiliLink, isYouTubeLink } from './links';
 import {defaultTranscode} from './transcode';
 export const desktop = Boolean(
   (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__,
@@ -19,7 +19,11 @@ export const settings = reactive<Settings>({
   quality_mode: "balanced",
   keep_source: true,
   concurrency: 2,
+  bili_batch_size: 20,
+  bili_rest_minutes: 10,
+  bili_concurrency: 1,
   auto_update: true,
+  auto_app_update: true,
   auto_open_youtube: true,
   download_after_verification: true,
   batch_output_dir: "",
@@ -27,6 +31,7 @@ export const settings = reactive<Settings>({
   filename_codecs: false,
 });
 export const snapshot = reactive<Snapshot>({
+  bili_guard: {blocked:false, rest_until:0, completed:0, today:0},
   tasks: [],
   settings: { ...settings },
   paused: false,
@@ -89,6 +94,15 @@ export async function syncYouTube() {
 export function heldByYouTube(task: Task) {
   return !!youtube.value.reason && task.kind === 'download' && task.status === 'queued' &&
     (!task.downloaded || task.subtitle_pending || task.settings.subtitles.enabled) && isYouTubeLink(task.source);
+}
+// The scheduler clears rest_until when the break ends. A local clock tick
+// updates only the countdown, never the permission to send new requests.
+export const biliHeld = computed(() => snapshot.bili_guard.blocked || snapshot.bili_guard.rest_until > 0);
+export function heldByBili(task: Task) {
+  return biliHeld.value && task.kind === 'download' && isBiliLink(task.source);
+}
+export function biliBlocked(task: Task) {
+  return snapshot.bili_guard.blocked && heldByBili(task);
 }
 export const proxySettings = computed(() => ({
   proxy_mode: settings.proxy_mode,
@@ -215,6 +229,7 @@ export async function addTasks(
   return count;
 }
 export function label(t: Task) {
+  if (t.status === 'queued' && heldByBili(t)) return snapshot.bili_guard.blocked ? 'B 站已暂停' : 'B 站休息中';
   if (heldByYouTube(t)) return youtube.value.reason === 'rate' ? '等待重试' : '等待验证';
   return ({
     awaiting_name: "等待选择文件名",

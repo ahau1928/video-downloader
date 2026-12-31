@@ -1,6 +1,6 @@
 ; Based on Tauri CLI 2.11.2, crates/tauri-bundler/src/bundle/windows/nsis/installer.nsi
 ; https://github.com/tauri-apps/tauri/tree/tauri-cli-v2.11.2 (MIT, see LICENSE.tauri)
-; Local changes implement in-place upgrades for this current-user Windows package.
+; Local changes implement full and upgrade-only packages from the same build.
 
 Unicode true
 ManifestDPIAware true
@@ -21,6 +21,7 @@ ManifestDPIAwareness PerMonitorV2
 !include FileFunc.nsh
 !include x64.nsh
 !include WordFunc.nsh
+!include "Win\RestartManager.nsh"
 !include "utils.nsh"
 !include "FileAssociation.nsh"
 !include "Win\COM.nsh"
@@ -74,10 +75,21 @@ Var NoShortcutMode
 Var WixMode
 Var OldMainBinaryName
 Var UpgradeFrom
+Var KeepYt
+Var KeepFF
+Var KeepDeno
+; The Tauri 2.13 language files refer to these values by name.
+Var ExistingVersionKind
+Var Webview2DownloadResult
+Var Webview2InstallExitCode
 
 Name "${PRODUCTNAME}"
 BrandingText "${COPYRIGHT}"
+!ifdef LIGHT_UPGRADE
+OutFile "nsis-upgrade.exe"
+!else
 OutFile "${OUTFILE}"
+!endif
 
 ; We don't actually use this value as default install path,
 ; it's just for nsis to append the product name folder in the directory selector
@@ -226,13 +238,13 @@ Function PageReinstall
   ; Compare this installar version with the existing installation
   ; and modify the messages presented to the user accordingly
   compare_version:
-  StrCpy $R4 "$(older)"
+  StrCpy $ExistingVersionKind "$(older)"
   ${If} $WixMode = 1
     ReadRegStr $R0 HKLM "$R6" "DisplayVersion"
   ${Else}
     ReadRegStr $R0 SHCTX "${UNINSTKEY}" "DisplayVersion"
   ${EndIf}
-  ${IfThen} $R0 == "" ${|} StrCpy $R4 "$(unknown)" ${|}
+  ${IfThen} $R0 == "" ${|} StrCpy $ExistingVersionKind "$(unknown)" ${|}
 
   nsis_tauri_utils::SemverCompare "${VERSION}" $R0
   Pop $R0
@@ -247,7 +259,7 @@ Function PageReinstall
     StrCpy $R1 "$(olderOrUnknownVersionInstalled)"
     StrCpy $R2 "$(uninstallBeforeInstalling)"
     StrCpy $R3 "$(dontUninstall)"
-    !insertmacro MUI_HEADER_TEXT "$(alreadyInstalled)" "$(choowHowToInstall)"
+    !insertmacro MUI_HEADER_TEXT "$(alreadyInstalled)" "$(chooseHowToInstall)"
   ; Downgrading
   ${ElseIf} $R0 = -1
     StrCpy $R1 "$(newerVersionInstalled)"
@@ -257,7 +269,7 @@ Function PageReinstall
     !else
       StrCpy $R3 "$(dontUninstallDowngrade)"
     !endif
-    !insertmacro MUI_HEADER_TEXT "$(alreadyInstalled)" "$(choowHowToInstall)"
+    !insertmacro MUI_HEADER_TEXT "$(alreadyInstalled)" "$(chooseHowToInstall)"
   ${Else}
     Abort
   ${EndIf}
@@ -530,6 +542,13 @@ Function .onInit
   !if "${INSTALLMODE}" == "currentUser"
     Call DetectUpgrade
   !endif
+  !ifdef LIGHT_UPGRADE
+    ${If} $UpgradeFrom == ""
+      MessageBox MB_OK|MB_ICONEXCLAMATION "精简升级包仅适用于已安装的旧版视频下载器。请下载完整安装包。" /SD IDOK
+      SetErrorLevel 33
+      Quit
+    ${EndIf}
+  !endif
 FunctionEnd
 
 ; Only a matching, older NSIS install in this exact directory can skip
@@ -560,7 +579,44 @@ FunctionEnd
 Function ShowUpgradeWelcome
   ${If} $UpgradeFrom != ""
     ${NSD_SetText} $mui.WelcomePage.Title "升级${PRODUCTNAME}"
-    ${NSD_SetText} $mui.WelcomePage.Text "当前版本  v$UpgradeFrom$\r$\n升级至      v${VERSION}$\r$\n$\r$\n将在原目录覆盖安装，保留设置和任务记录。$\r$\n$\r$\n$INSTDIR$\r$\n$\r$\n如有任务正在进行，请先暂停任务并退出软件。"
+    ShowWindow $mui.WelcomePage.Text ${SW_HIDE}
+    ; Dialog units track the welcome page font and system DPI. The three
+    ; version labels share one baseline, independent of Chinese glyph widths.
+    ; Opaque labels avoid repaint gaps with the original MUI text hidden.
+    CreateFont $0 "Segoe UI" "11" "400"
+    CreateFont $1 "Segoe UI" "11" "700"
+    ${NSD_CreateLabel} 120u 41u 55u 18u "v$UpgradeFrom"
+    Pop $2
+    ${NSD_RemoveExStyle} $2 ${WS_EX_TRANSPARENT}
+    SendMessage $2 ${WM_SETFONT} $0 0
+    SetCtlColors $2 "4B5870" "FFFFFF"
+    ${NSD_CreateLabel} 177u 41u 20u 18u "→"
+    Pop $2
+    ${NSD_RemoveExStyle} $2 ${WS_EX_TRANSPARENT}
+    SendMessage $2 ${WM_SETFONT} $0 0
+    SetCtlColors $2 "4B5870" "FFFFFF"
+    ${NSD_CreateLabel} 200u 41u 115u 18u "v${VERSION}"
+    Pop $2
+    ${NSD_RemoveExStyle} $2 ${WS_EX_TRANSPARENT}
+    SendMessage $2 ${WM_SETFONT} $1 0
+    SetCtlColors $2 "3252D8" "FFFFFF"
+    ${NSD_CreateLabel} 120u 64u 195u 42u "在原目录升级，保留任务、设置和登录信息。$\r$\n$\r$\n继续使用已安装且可用的下载工具。"
+    Pop $2
+    ${NSD_RemoveExStyle} $2 ${WS_EX_TRANSPARENT}
+    SetCtlColors $2 "192B48" "FFFFFF"
+    ${NSD_CreateLabel} 120u 108u 195u 12u "安装位置"
+    Pop $2
+    ${NSD_RemoveExStyle} $2 ${WS_EX_TRANSPARENT}
+    SetCtlColors $2 "4B5870" "FFFFFF"
+    ${NSD_CreateLabel} 120u 122u 195u 14u "$INSTDIR"
+    Pop $2
+    ${NSD_RemoveExStyle} $2 ${WS_EX_TRANSPARENT}
+    ${NSD_AddStyle} $2 ${SS_PATHELLIPSIS}|${SS_NOPREFIX}
+    SetCtlColors $2 "192B48" "FFFFFF"
+    ${NSD_CreateLabel} 120u 150u 195u 28u "如有任务正在进行，请先暂停任务并退出软件。"
+    Pop $2
+    ${NSD_RemoveExStyle} $2 ${WS_EX_TRANSPARENT}
+    SetCtlColors $2 "4B5870" "FFFFFF"
     ${NSD_SetText} $mui.Button.Next "立即升级"
   ${EndIf}
 FunctionEnd
@@ -584,12 +640,22 @@ FunctionEnd
 ; A silent or passive upgrade must never kill a running download.
 Function CheckUpgradeReady
   ${IfThen} $UpgradeFrom == "" ${|} Return ${|}
+  StrCpy $1 0
   retry:
   nsis_tauri_utils::FindProcessCurrentUser "${MAINBINARYNAME}.exe"
   Pop $0
   ${If} $0 = 0
     ${If} ${Silent}
     ${OrIf} $PassiveMode = 1
+      ; Tauri starts the installer just before its own process exits.
+      ${If} $UpdateMode = 1
+        ${If} $1 < 50
+          IntOp $1 $1 + 1
+          Sleep 200
+          Goto retry
+        ${EndIf}
+        MessageBox MB_ICONEXCLAMATION|MB_OK "软件仍在运行，升级已取消。请退出软件后重试。" /SD IDOK
+      ${EndIf}
       SetErrorLevel 32
       Quit
     ${EndIf}
@@ -597,6 +663,98 @@ Function CheckUpgradeReady
     Abort
   ${EndIf}
 FunctionEnd
+
+; Only probe tools in a matching, previous installation. Check a whole group
+; before writing any files, so an incomplete FFmpeg pair or yt-dlp runtime
+; can be repaired together. User-managed tools outside of bin are untouched.
+Function CheckBundledTools
+  StrCpy $KeepYt 0
+  StrCpy $KeepFF 0
+  StrCpy $KeepDeno 0
+  ${IfThen} $UpgradeFrom == "" ${|} Return ${|}
+
+  DetailPrint "正在检查已安装的下载工具…"
+  IfFileExists "$INSTDIR\bin\yt-dlp.exe" 0 check_ff
+  IfFileExists "$INSTDIR\bin\_internal\base_library.zip" 0 check_ff
+  nsExec::ExecToStack /TIMEOUT=10000 '"$INSTDIR\bin\yt-dlp.exe" --ignore-config --version'
+  Pop $0
+  Pop $1
+  StrCmp $0 0 0 check_ff
+  StrCmp $1 "" check_ff
+  StrCpy $KeepYt 1
+
+  check_ff:
+  IfFileExists "$INSTDIR\bin\ffmpeg.exe" 0 check_deno
+  IfFileExists "$INSTDIR\bin\ffprobe.exe" 0 check_deno
+  nsExec::ExecToStack /TIMEOUT=10000 '"$INSTDIR\bin\ffmpeg.exe" -version'
+  Pop $0
+  Pop $1
+  StrCmp $0 0 0 check_deno
+  ${WordFind} "$1" " " "+3" $2
+  StrCmp $2 "" check_deno
+  nsExec::ExecToStack /TIMEOUT=10000 '"$INSTDIR\bin\ffprobe.exe" -version'
+  Pop $0
+  Pop $1
+  StrCmp $0 0 0 check_deno
+  ${WordFind} "$1" " " "+3" $3
+  StrCmp $2 $3 0 check_deno
+  StrCpy $KeepFF 1
+
+  check_deno:
+  IfFileExists "$INSTDIR\bin\deno.exe" 0 checked
+  nsExec::ExecToStack /TIMEOUT=10000 '"$INSTDIR\bin\deno.exe" --version'
+  Pop $0
+  Pop $1
+  StrCmp $0 0 0 checked
+  StrCmp $1 "" checked
+  StrCpy $KeepDeno 1
+
+  checked:
+  ClearErrors
+  !ifdef LIGHT_UPGRADE
+    StrCmp "$KeepYt$KeepFF$KeepDeno" "111" 0 incomplete
+    IfFileExists "$INSTDIR\bin\bundled-tools.json" 0 incomplete
+    Return
+    incomplete:
+    MessageBox MB_OK|MB_ICONEXCLAMATION "下载工具不完整或无法启动。请改用完整安装包修复，本次未更改软件。" /SD IDOK
+    SetErrorLevel 33
+    Quit
+  !endif
+FunctionEnd
+
+; The upgrade-only build omits all bin payloads at compile time but retains
+; the full uninstaller file list. Always refresh the extension and updater.
+!macro InstallResource target source
+  !searchreplace appResource "${target}" "bin\" ""
+  !if "${target}" == "${appResource}"
+    File /a "/oname=${target}" "${source}"
+  !else ifndef LIGHT_UPGRADE
+    !if "${target}" == "bin\ffmpeg.exe"
+      ${If} $KeepFF != 1
+    !else if "${target}" == "bin\ffprobe.exe"
+      ${If} $KeepFF != 1
+    !else if "${target}" == "bin\deno.exe"
+      ${If} $KeepDeno != 1
+    !else if "${target}" == "bin\yt-dlp.exe"
+      ${If} $KeepYt != 1
+    !else
+      !searchreplace ytResource "${target}" "bin\_internal\" ""
+      !if "${ytResource}" != "${target}"
+        ${If} $KeepYt != 1
+      !else
+        ; Keep the original factory manifests and notices unless replacing
+        ; every tool or restoring a missing file. Actual versions are probed
+        ; by the app, not inferred from these factory defaults.
+        ${If} "$KeepYt$KeepFF$KeepDeno" == "000"
+        ${OrIfNot} ${FileExists} "$INSTDIR\${target}"
+      !endif
+      !undef ytResource
+    !endif
+    File /a "/oname=${target}" "${source}"
+    ${EndIf}
+  !endif
+  !undef appResource
+!macroend
 
 Section EarlyChecks
   ; Abort silent installer if downgrades is disabled
@@ -637,8 +795,8 @@ Section WebView2
         Delete "$TEMP\MicrosoftEdgeWebview2Setup.exe"
         DetailPrint "$(webview2Downloading)"
         NSISdl::download "https://go.microsoft.com/fwlink/p/?LinkId=2124703" "$TEMP\MicrosoftEdgeWebview2Setup.exe"
-        Pop $0
-        ${If} $0 == "success"
+        Pop $Webview2DownloadResult
+        ${If} $Webview2DownloadResult == "success"
           DetailPrint "$(webview2DownloadSuccess)"
         ${Else}
           DetailPrint "$(webview2DownloadError)"
@@ -669,8 +827,8 @@ Section WebView2
       install_webview2:
         DetailPrint "$(installingWebview2)"
         ; $6 holds the path to the webview2 installer
-        ExecWait "$6 ${WEBVIEW2INSTALLERARGS} /install" $1
-        ${If} $1 = 0
+        ExecWait '"$6" ${WEBVIEW2INSTALLERARGS} /install' $Webview2InstallExitCode
+        ${If} $Webview2InstallExitCode = 0
           DetailPrint "$(webview2InstallSuccess)"
         ${Else}
           DetailPrint "$(webview2InstallError)"
@@ -695,8 +853,8 @@ Section WebView2
           ${If} $R1 != ""
             ; Chromium updater docs: https://source.chromium.org/chromium/chromium/src/+/main:docs/updater/user_manual.md
             ; Modified from "HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Microsoft EdgeWebView\ModifyPath"
-            ExecWait `"$R1" /install appguid=${WEBVIEW2APPGUID}&needsadmin=true` $1
-            ${If} $1 = 0
+            ExecWait `"$R1" /install appguid=${WEBVIEW2APPGUID}&needsadmin=true` $Webview2InstallExitCode
+            ${If} $Webview2InstallExitCode = 0
               DetailPrint "$(webview2InstallSuccess)"
             ${Else}
               MessageBox MB_ICONEXCLAMATION|MB_ABORTRETRYIGNORE "$(webview2InstallError)" IDIGNORE ignore IDRETRY update_webview
@@ -720,18 +878,25 @@ Section Install
     Call CheckUpgradeReady
     SetOverwrite on
   ${Else}
-    !insertmacro CheckIfAppIsRunning "${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+    !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
   ${EndIf}
+  Call CheckBundledTools
 
   ; Copy main executable
   File "${MAINBINARYSRCPATH}"
 
   ; Copy resources
   {{#each resources_dirs}}
-    CreateDirectory "$INSTDIR\\{{this}}"
+    !searchreplace appDir "{{this}}" "bin\_internal" ""
+    !if "${appDir}" == "{{this}}"
+      CreateDirectory "$INSTDIR\\{{this}}"
+    !else ifndef LIGHT_UPGRADE
+      ${IfThen} $KeepYt != 1 ${|} CreateDirectory "$INSTDIR\\{{this}}" ${|}
+    !endif
+    !undef appDir
   {{/each}}
   {{#each resources}}
-    File /a "/oname={{this.[1]}}" "{{no-escape @key}}"
+    !insertmacro InstallResource "{{this.[1]}}" "{{no-escape @key}}"
   {{/each}}
 
   ; Copy external binaries
@@ -859,7 +1024,7 @@ Section Uninstall
     !insertmacro NSIS_HOOK_PREUNINSTALL
   !endif
 
-  !insertmacro CheckIfAppIsRunning "${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+  !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
 
   ; Delete the app directory and its content from disk
   ; Copy main executable

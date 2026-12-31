@@ -149,7 +149,7 @@ if marker.exists() && request.conflict_action.is_empty(){return Err(conflict_err
 let (planned,_reserve)=reserve(&planned)?;
 let work=records.join(format!("{key}-work"));
 if !work.exists(){let _=fs::rename(records.join("legacy").join(format!("{key}-work")),&work);}
-fs::create_dir_all(&work).map_err(|e|e.to_string())?;let template=work.join("media.%(ext)s");let mut args=vec!["--newline".into(),"--progress".into(),"--progress-template".into(),"download:__VD_PROGRESS__%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s".into(),"--format".into(),selection.format_selector.clone().into(),"--output".into(),template.into_os_string(),"--print".into(),"after_move:filepath".into(),"--no-simulate".into(),"--continue".into(),"--retries".into(),"3".into(),"--fragment-retries".into(),"3".into()];if audio_only{args.extend(["--extract-audio".into(),"--audio-format".into(),"mp3".into(),"--audio-quality".into(),"0".into()])}else{args.extend(["--merge-output-format".into(),container.into(),"--remux-video".into(),container.into()])}if let Some(proxy)=clean_proxy(request.proxy.as_deref()){args.extend(["--proxy".into(),proxy.into()]);}else{args.extend(["--proxy".into(),"".into()])}let _cookie_lease=if !metadata.anonymous {push_cookies_args(&app,&mut args,&request.url,request.cookies_browser.as_deref(),request.cookies_file.as_deref())?}else{None};
+fs::create_dir_all(&work).map_err(|e|e.to_string())?;let template=work.join("media.%(ext)s");let mut args=vec!["--newline".into(),"--progress".into(),"--progress-template".into(),"download:__VD_PROGRESS__%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s".into(),"--format".into(),selection.format_selector.clone().into(),"--output".into(),template.into_os_string(),"--print".into(),"after_move:filepath".into(),"--no-simulate".into(),"--continue".into()];if audio_only{args.extend(["--extract-audio".into(),"--audio-format".into(),"mp3".into(),"--audio-quality".into(),"0".into()])}else{args.extend(["--merge-output-format".into(),container.into(),"--remux-video".into(),container.into()])}if let Some(proxy)=clean_proxy(request.proxy.as_deref()){args.extend(["--proxy".into(),proxy.into()]);}else{args.extend(["--proxy".into(),"".into()])}let _cookie_lease=if !metadata.anonymous {push_cookies_args(&app,&mut args,&request.url,request.cookies_browser.as_deref(),request.cookies_file.as_deref())?}else{None};
 let context = reuse::context(&request.url, request.proxy.as_deref(), &args);
 let info = reuse::lookup(context, &metadata, &selection.format_selector);
 let output = transfer(&app, args, &request.url, &stem, info)?;
@@ -175,8 +175,6 @@ fn redact_stream_urls(mut text: String) -> String {
 fn transfer(
     app: &AppHandle, args: Vec<OsString>, url: &str, stem: &str, info: Option<Arc<[u8]>>,
 ) -> Result<ProcessOutput, String> {
-    let program = resolve_tool(app, "yt-dlp");
-    let args = yt_args(app, args);
     let run = |input: Option<Arc<[u8]>>| {
         let mut command = args.clone();
         if input.is_some() {
@@ -185,7 +183,7 @@ fn transfer(
             command.extend(["--".into(), url.into()]);
         }
         let mut last_emit = std::time::Instant::now() - Duration::from_secs(1);
-        process::run_with_input(&program, command, Duration::from_secs(86400), input, |line| {
+        run_yt_request(app, url, command, Duration::from_secs(86400), input, |line| {
             if let Some(p) = parse_download_progress_line(line, stem) {
                 if last_emit.elapsed() > Duration::from_millis(200) {
                     queue::progress(app, p.percent.min(99.), &p.stage, &p.speed, &p.eta);
@@ -204,7 +202,7 @@ fn transfer(
     if let Some(data) = info {
         queue::progress(app, 0., "正在连接下载源", "", "");
         match run(Some(data.clone())) {
-            Err(e) if !process::cancelled() && reuse::needs_refresh(&e) => {
+            Err(e) if !process::cancelled() && reuse::needs_refresh(url, &e) => {
                 reuse::invalidate(&data);
                 queue::progress(app, 0., "正在刷新下载地址", "", "");
             }

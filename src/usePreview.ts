@@ -1,6 +1,6 @@
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue';
-import { activePage, authRevision, grantRevision, youtube, syncYouTube, command, desktop, proxySettings, ready, settings, systemRoute, routeError } from './store';
-import { isVideoLink, isYouTubeLink, isBiliSeason, linkKey } from './links';
+import { activePage, authRevision, biliHeld, grantRevision, youtube, syncYouTube, command, desktop, proxySettings, ready, settings, systemRoute, routeError } from './store';
+import { isBiliLink, isVideoLink, isYouTubeLink, isBiliSeason, linkKey } from './links';
 import type { Metadata } from './types';
 
 const TTL = 120_000;
@@ -24,9 +24,10 @@ export function usePreview(onFormats: (details: boolean) => void) {
     if (onYouTube.value) return 'youtube';
     const host = new URL(url.value.trim()).hostname;
     if (host === 'vimeo.com' || host.endsWith('.vimeo.com')) return 'vimeo';
-    if (host === 'bilibili.com' || host.endsWith('.bilibili.com') || host === 'b23.tv') return 'bili';
+    if (isBiliLink(url.value)) return 'bili';
     return '';
   });
+  const biliOnHold = computed(() => biliHeld.value && site.value === 'bili');
   const cache = new Map<string, { expires: number; data: Metadata }>();
   const context = computed(() => JSON.stringify([
     proxySettings.value, settings.cookies_browser,
@@ -61,7 +62,7 @@ export function usePreview(onFormats: (details: boolean) => void) {
 
   async function analyze(force = false, retry = false, revision?: number, onVerified?: () => Promise<void>) {
     clearTimeout(timer);
-    if (season.value || !valid.value || !ready.value || (pending && !force)) return;
+    if (season.value || biliOnHold.value || !valid.value || !ready.value || (pending && !force)) return;
     if (held.value && (!retry || youtube.value.retrying)) return;
     const value = url.value.trim();
     const grant = site.value === 'bili' ? authRevision.value :
@@ -123,7 +124,7 @@ export function usePreview(onFormats: (details: boolean) => void) {
 
   function schedule() {
     reset();
-    if (desktop && !season.value && !held.value && valid.value && ready.value && activePage.value === 'download') {
+    if (desktop && !season.value && !held.value && !biliOnHold.value && valid.value && ready.value && activePage.value === 'download') {
       timer = setTimeout(() => void analyze(), 320);
     }
   }
@@ -133,6 +134,7 @@ export function usePreview(onFormats: (details: boolean) => void) {
     void analyze();
   }
   watch(url, schedule, { flush: 'sync' });
+  watch(biliOnHold, onHold => { if (onHold) reset(); }, {flush:'sync'});
   watch([context, ready], () => {
     cache.clear();
     schedule();
@@ -148,5 +150,5 @@ export function usePreview(onFormats: (details: boolean) => void) {
     if (page === 'download' && !metadata.value && !probeError.value && !pending) schedule();
   });
   onBeforeUnmount(() => { stop(); cache.clear(); });
-  return { url, valid, season, held, metadata, probing, detailsLoading, probeError, cached, analyze, pasteUrl, stop, previewId };
+  return { url, valid, season, held, biliOnHold, metadata, probing, detailsLoading, probeError, cached, analyze, pasteUrl, stop, previewId };
 }

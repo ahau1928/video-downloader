@@ -70,17 +70,23 @@ impl Drop for Scratch{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
 
 pub fn download(app:&AppHandle,url:&str,settings:&queue::Settings,video:Option<&Path>,season:Option<&queue::Season>)->Result<DownloadResult,String>{
     settings.subtitles.validate()?;validate_url(url)?;
+    if is_bilibili(url) { queue::bili::check(app)?; }
     let dir=PathBuf::from(&settings.output_dir);if !dir.is_dir(){return Err("字幕保存目录不存在".into())}
     let scratch=Scratch(app_data_dir(app).join("subtitle-work").join(queue::unique_id()));fs::create_dir_all(&scratch.0).map_err(|e|e.to_string())?;
     let mut common:Vec<OsString>=vec!["--proxy".into(),settings.network.resolve(url)?.unwrap_or_default().into()];
     let _lease=push_cookies_args(app,&mut common,url,Some(&settings.cookies_browser),None)?;
     queue::progress(app,0.,"正在读取字幕列表","","");
     let mut args=common.clone();args.extend(["-J".into(),"--skip-download".into(),"--ignore-no-formats-error".into(),"--".into(),url.into()]);
-    let output=process::run(&resolve_tool(app,"yt-dlp"),yt_args(app,args),Duration::from_secs(120),|_|{})
-        .map_err(|e| if process::cancelled() { "任务已取消".to_string() }
+    let output=run_yt_request(app,url,args,Duration::from_secs(120),None,|_|{})
+        .map_err(|e| if is_bilibili(url) && is_bili_412(&e) { BILI_412.into() }
+            else if process::cancelled() { "任务已取消".to_string() }
             else if youtube::reason(&e).is_some() { e }
             else { "字幕列表获取失败，请检查网站授权或网络后重试".to_string() })?;
-    let data:Value=serde_json::from_str(&output.stdout).map_err(|_|"字幕列表数据无效")?;
+    let mut data:Value=serde_json::from_str(&output.stdout).map_err(|_|"字幕列表数据无效")?;
+    // --load-info-json can re-extract the original page after an error.
+    if is_bilibili(url) {
+        if let Some(info) = data.as_object_mut() { info.remove("webpage_url"); }
+    }
     if let Some(id)=queue::current(){if let Some(title)=data["title"].as_str(){queue::edit(app,&id,|t|t.title=title.into(),true);}}
     let info=scratch.0.join("info.json");atomic_json(&info,&data)?;
     let families=if settings.subtitles.language=="bilingual"{vec!["zh","en"]}else{vec![settings.subtitles.language.as_str()]};
@@ -92,8 +98,8 @@ pub fn download(app:&AppHandle,url:&str,settings:&queue::Settings,video:Option<&
         let mut args=common.clone();args.extend(["--load-info-json".into(),info.clone().into_os_string(),"--skip-download".into(),"--ignore-no-formats-error".into(),
             if track.automatic{"--no-write-subs".into()}else{"--write-subs".into()},if track.automatic{"--write-auto-subs".into()}else{"--no-write-auto-subs".into()},
             "--sub-langs".into(),track.language.clone().into(),"--sub-format".into(),"vtt/srt/best".into(),"--convert-subs".into(),"srt".into(),"--output".into(),folder.join("subtitle.%(ext)s").into_os_string()]);
-        process::run(&resolve_tool(app,"yt-dlp"),yt_args(app,args),Duration::from_secs(120),|_|{})
-            .map_err(|e|if process::cancelled(){"任务已取消"}else if youtube::reason(&e).is_some(){e.as_str()}else if e.contains("429"){"网站限制了字幕请求（HTTP 429），请稍后重试"}else if e.contains("403"){"网站拒绝了字幕请求（HTTP 403），请更新网站授权后重试"}else{"字幕下载或 SRT 转换失败，请稍后重试；网站可能限制字幕访问"}.to_string())?;
+        run_yt_request(app,url,args,Duration::from_secs(120),None,|_|{})
+            .map_err(|e|if is_bilibili(url) && is_bili_412(&e){BILI_412}else if process::cancelled(){"任务已取消"}else if youtube::reason(&e).is_some(){e.as_str()}else if e.contains("429"){"网站限制了字幕请求（HTTP 429），请稍后重试"}else if e.contains("403"){"网站拒绝了字幕请求（HTTP 403），请更新网站授权后重试"}else{"字幕下载或 SRT 转换失败，请稍后重试；网站可能限制字幕访问"}.to_string())?;
         let path=fs::read_dir(&folder).map_err(|e|e.to_string())?.flatten().map(|e|e.path()).find(|p|p.extension().is_some_and(|x|x=="srt")).ok_or("网站未返回可用的 SRT 字幕")?;
         let text=fs::read_to_string(path).map_err(|_|"字幕文件无法读取")?;
         downloaded.push((family.to_string(),parse(&text)?));descriptions.push(format!("{}：{}（{}）",family,track.language,if track.automatic{"网站自动生成/翻译"}else{"原生"}));

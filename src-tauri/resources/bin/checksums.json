@@ -1,22 +1,22 @@
 [
-  {
-    "file": "deno.exe",
-    "bytes": 97316640,
-    "sha256": "2FF9493DFA356BE2975F477025EA770088E9E9CB2C83D983236D13561B96B7A6"
-  },
-  {
-    "file": "ffmpeg.exe",
-    "bytes": 102856192,
-    "sha256": "72A489ECCD008C2EC2C0A5856C5C75BC3D8BBFA90166C4566865C246445E6AA3"
-  },
-  {
-    "file": "ffprobe.exe",
-    "bytes": 102652416,
-    "sha256": "19202B23C0043F15AD1B7BCE2344F406FD52BD6EFD8F995CE02E7392A1CEC52F"
-  },
-  {
-    "file": "yt-dlp.exe",
-    "bytes": 7266348,
-    "sha256": "25A7FD29381D2487EA8380B9FE1CFF34AE5BB264BC733CFD430595BAE52AA309"
-  }
+    {
+        "file":  "deno.exe",
+        "bytes":  101156128,
+        "sha256":  "428008EA031E5DE664A50D321E1F628BDE45D6D40D333E861868B1AF412340B2"
+    },
+    {
+        "file":  "ffmpeg.exe",
+        "bytes":  110590976,
+        "sha256":  "ED8F66CB877087A96F5BBB40A2944F0E764F2AD8870D5CB647360D912E62BC07"
+    },
+    {
+        "file":  "ffprobe.exe",
+        "bytes":  110374912,
+        "sha256":  "DF0199F606FAA88E9AD192732A7C3987ACFB647663534C297772E17730611A08"
+    },
+    {
+        "file":  "yt-dlp.exe",
+        "bytes":  10671744,
+        "sha256":  "D31440E11B6C086695FFC2E60561DAFC95082766AD36D8EE3EE63EC2C63F2329"
+    }
 ]

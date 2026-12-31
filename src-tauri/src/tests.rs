@@ -63,9 +63,55 @@ fn filename_suffix_is_human_readable() {
 }
 #[test]
 fn bili_access_errors_are_not_login_requirements() {
-    assert!(bili_retryable("HTTP Error 412"));
-    assert!(bili_error("HTTP Error 412").contains("不代表必须登录"));
+    assert!(!bili_retryable("HTTP Error 412"));
+    assert_eq!(bili_error("HTTP Error 412"), BILI_412);
+    assert!(bili_retryable("stale login cookies"));
     assert!(!is_bilibili("https://bilibili.com.example.org/video/test"));
+}
+#[test]
+fn bili_denial_is_detected_without_false_positives_or_retries() {
+    for raw in [
+        "ERROR: HTTP Error 412: Precondition Failed",
+        "WARNING: HTTP/2 412",
+        "curl: (22) The requested URL returned error: 412",
+        "ERROR: [BiliBili] xyz: Request is blocked by server (412), please add cookies, wait and try later.",
+        "ERROR: BiliBili API code: -412",
+        r#"{"code":-412,"message":"请求被拦截"}"#,
+        BILI_412,
+    ] {
+        assert!(is_bili_412(raw), "{raw}");
+        assert!(!bili_retryable(&format!("{raw} (login cookies unavailable)")));
+        assert_eq!(bili_error(raw), BILI_412);
+    }
+    for raw in [
+        "curl: (28) Operation timed out after 412 milliseconds", "HTTP Error 4120",
+        "HTTP Error 403: BV412example", "https://www.bilibili.com/video/BV1412?p=412",
+        "Unable to connect to http://127.0.0.1:412", "第 412 集 - HTTP 412.mp4",
+        "NAME_CONFLICT:{\"existing\":\"HTTP 412 - title.mp4\"}", "错误码 -4123",
+        "HTTP 429", "B 站请求已暂停，请确认网站恢复后手动继续。",
+    ] {
+        assert!(!is_bili_412(raw), "{raw}");
+    }
+}
+#[test]
+fn bili_policy_is_domain_scoped_and_also_covers_short_links() {
+    for url in ["https://bilibili.com/video/1","https://space.bilibili.com./1",
+        "HTTP://B23.TV/abc", "https://www.b23.tv/abc"] {
+        assert!(is_bilibili(url), "{url}");
+    }
+    for url in ["https://fakeb23.tv/", "https://b23.tv.example.org/",
+        "https://example.org/?url=https://bilibili.com", "file://bilibili.com/user/412.mp4"] {
+        assert!(!is_bilibili(url), "{url}");
+    }
+    for transfer in [true, false] {
+        let args = request_retry_args(true, transfer);
+        for opt in ["--retries","--fragment-retries","--extractor-retries"] {
+            assert!(args.windows(2).any(|pair| pair == [opt, "0"]));
+        }
+        assert!(args.contains(&"--abort-on-unavailable-fragments"));
+    }
+    assert!(request_retry_args(false,false).is_empty());
+    assert_eq!(request_retry_args(false,true),["--retries","3","--fragment-retries","3"]);
 }
 #[test]
 fn suffix_defaults_to_resolution_without_codecs() {
@@ -186,9 +232,13 @@ fn reuse_checks_cookie_contents_and_skips_unversioned_browser_profiles() {
 
 #[test]
 fn refresh_only_for_download_source_errors() {
-    assert!(reuse::needs_refresh("ERROR: HTTP Error 403: Forbidden"));
-    assert!(reuse::needs_refresh("Requested format is not available"));
+    let site = "https://www.bilibili.com/video/BV1Demo00001";
+    assert!(reuse::needs_refresh(site, "ERROR: HTTP Error 403: Forbidden"));
+    assert!(reuse::needs_refresh(site, "Requested format is not available"));
+    let denied = "unable to open url: HTTP Error 412: Precondition Failed";
+    assert!(!reuse::needs_refresh(site, denied));
+    assert!(reuse::needs_refresh("https://example.org/video", denied));
     for msg in ["任务已取消", "no space left on device", "permission denied", "HTTP Error 429", "unable to open url HTTP Error 429", youtube::VERIFY] {
-        assert!(!reuse::needs_refresh(msg));
+        assert!(!reuse::needs_refresh(site, msg));
     }
 }

@@ -1,4 +1,4 @@
-import { command, proxySettings } from './store';
+import { biliHeld, command, proxySettings } from './store';
 
 type Callback = (image: string) => void;
 type Job = { url: string; callbacks: Set<Callback>; running: boolean; network: typeof proxySettings.value };
@@ -25,6 +25,7 @@ function remember(url: string, image: string) {
 }
 
 function pump() {
+  if (biliHeld.value) return;
   for (const [key, job] of jobs) {
     if (active >= 3) return;
     if (job.running) continue;
@@ -48,6 +49,7 @@ function pump() {
 export function requestCover(url: string, show: Callback) {
   const cached = recent.get(url);
   if (cached) { show(cached); return; }
+  if (biliHeld.value) return;
   const network = proxySettings.value;
   const key = JSON.stringify([url,network]);
   let job = jobs.get(key);

@@ -3,6 +3,9 @@ import { ref, onMounted, onBeforeUnmount, computed, watch, defineAsyncComponent 
 import { ArrowDownToLine, ArrowLeftRight, Settings, FolderOpen, Globe2, Plus, X, CheckCircle2, ChevronRight, TriangleAlert } from '@lucide/vue';
 import { listen } from '@tauri-apps/api/event';
 import appConfig from '../src-tauri/tauri.conf.json';
+import { appBadge, appUpdate, startAppUpdates, appCommandPending, updateApp } from './appUpdate';
+import { vDialog } from './dialog';
+import AppLogo from './components/AppLogo.vue';
 import DownloadPanel from './components/DownloadPanel.vue';
 import TaskList from './components/TaskList.vue';
 import {
@@ -32,6 +35,10 @@ watch(page, value => {
   visited.value.add(value);
   window.scrollTo({ top: 0 });
 });
+function showAbout() {
+  openSettings('about');
+  window.scrollTo({ top: 0 });
+}
 function revealFolder() {
   if (settings.output_dir) void openFolder(settings.output_dir);
   else void chooseDirectory().catch(showError);
@@ -41,6 +48,7 @@ onMounted(async () => {
   try {
     track(await initialize());
     if (desktop && !disposed) {
+      void startAppUpdates().then(track).catch(showError);
       track(await listen<{ paths: string[] }>('tauri://drag-drop', e => {
         if (page.value === 'transcode') void transcodePanel.value?.addPaths(e.payload.paths);
       }));
@@ -58,14 +66,7 @@ onBeforeUnmount(() => {
   <div class="app-shell">
     <aside class="sidebar">
       <div class="brand">
-        <svg width="36" height="36" viewBox="0 0 36 36" aria-hidden="true">
-          <defs><linearGradient id="logo" x1="0" y1="0" x2=".8" y2="1">
-            <stop stop-color="#6698ff"/><stop offset="1" stop-color="#364feb"/>
-          </linearGradient></defs>
-          <rect width="36" height="36" rx="11" fill="url(#logo)"/>
-          <path d="M11 11.6 17.9 18.5 25 11.6" fill="none" stroke="#a6c7ff" stroke-width="3.6" stroke-linejoin="round" stroke-linecap="round"/>
-          <path d="M11 18.5 17.9 25.4 25 18.5" fill="none" stroke="white" stroke-width="3.6" stroke-linejoin="round" stroke-linecap="round"/>
-        </svg>
+        <AppLogo/>
         <strong>视频下载器</strong>
       </div>
       <nav aria-label="主导航">
@@ -80,7 +81,12 @@ onBeforeUnmount(() => {
         <button class="side-folder" @click="revealFolder" :disabled="!ready" :title="settings.output_dir || '打开下载目录'">
           <FolderOpen :size="18"/>下载目录<ChevronRight :size="14"/>
         </button>
-        <div class="version">版本 {{ appConfig.version }}<span v-if="!desktop"> · 网页预览</span></div>
+        <button class="version" title="关于与软件更新" @click="showAbout">
+          <span>版本 {{ appConfig.version }}</span>
+          <span v-if="appBadge" class="version-badge">{{ appBadge }}</span>
+          <span v-else-if="!desktop">网页预览</span>
+          <ChevronRight v-else :size="14"/>
+        </button>
       </div>
     </aside>
 
@@ -112,6 +118,19 @@ onBeforeUnmount(() => {
         <SettingsPanel/>
       </section>
     </main>
+    <div v-if="appUpdate.phase === 'busy' && !appCommandPending" v-dialog class="modal-backdrop"
+      @click.self="updateApp('cancel')" @keydown.esc="updateApp('cancel')">
+      <section class="modal" role="dialog" aria-modal="true" aria-labelledby="upgrade-confirm">
+        <h2 id="upgrade-confirm">当前有 {{ appUpdate.busy }} 项任务正在处理</h2>
+        <p class="muted">升级会重启软件。可以等任务完成，或暂停下载和转码后升级。解析或工具更新完成后才会安装。</p>
+        <p class="fine">暂停的任务会保留在队列中，重启后可手动继续。转码可能需要从头开始。</p>
+        <footer class="modal-actions">
+          <button class="button quiet" @click="updateApp('cancel')">稍后提醒</button>
+          <button class="button" @click="updateApp('pause')">暂停任务并升级</button>
+          <button class="button primary" @click="updateApp('wait')">任务完成后升级</button>
+        </footer>
+      </section>
+    </div>
     <div v-if="message && messagePage === page" class="bottom-notice" aria-live="polite" role="status">
       <CheckCircle2 :size="17"/><span>{{ message }}</span>
       <button class="icon-button" aria-label="关闭提示" @click="message = ''"><X :size="16"/></button>

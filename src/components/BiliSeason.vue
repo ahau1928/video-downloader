@@ -2,7 +2,7 @@
 import { computed, nextTick, ref, watch } from 'vue';
 import { ArrowDownToLine, ChevronLeft, ChevronRight, ListChecks, ListPlus, ListVideo, LoaderCircle, TriangleAlert, X } from '@lucide/vue';
 import { vDialog } from '../dialog';
-import { frozenSettings, settings } from '../store';
+import { biliHeld, frozenSettings, settings, snapshot } from '../store';
 import { useBiliSeason, seasonNumber, type SeasonItem } from '../useBiliSeason';
 import VideoThumbnail from './VideoThumbnail.vue';
 
@@ -10,7 +10,7 @@ const props = defineProps<{ url: string; quality: number | null; mode: string }>
 const emit = defineEmits<{done: []; busy:[value:boolean]}>();
 const picking = ref(false);
 const list = ref<HTMLElement>();
-const { first,current,pageCount,loading,error,adding,stopped,picked,nextPage,added,processed,
+const { first,current,pageCount,loading,error,adding,stopped,waitingForRest,picked,nextPage,added,processed,
   visit,cancelRead,stop,downloadAll,downloadSelected } = useBiliSeason(props.url,
   () => ({...frozenSettings(),quality_height:props.quality,output_mode:props.mode}), () => emit('done'));
 
@@ -85,8 +85,10 @@ defineExpose({primary,label,loading,adding,stop});
       <div v-if="first" class="season-name">
         <strong :title="first.name">{{ first.name }}</strong><span>{{ first.total }} 条视频</span>
       </div>
-      <strong v-else>{{ loading ? '正在读取 B 站合集目录…' : stopped ? '已停止读取合集' : '未能读取合集' }}</strong>
-      <p v-if="error && !picking" role="alert" class="error-text">
+      <strong v-else>{{ biliHeld ? '已暂停读取合集' : loading ? '正在读取 B 站合集目录…' : stopped ? '已停止读取合集' : '未能读取合集' }}</strong>
+      <p v-if="waitingForRest">已添加 {{ added }} 条。保留当前链接，休息后将自动继续添加。</p>
+      <p v-else-if="biliHeld && processed">已添加 {{ added }} 条，恢复后可点“继续添加”读取剩余页面。</p>
+      <p v-else-if="error && !picking" role="alert" class="error-text">
         {{ processed ? '已添加 ' + added + ' 条，第 ' + nextPage + ' 页未完成。' : '' }}{{ error }}
       </p>
       <p v-else-if="adding || processed">
@@ -95,7 +97,8 @@ defineExpose({primary,label,loading,adding,stop});
       <p v-else-if="first" class="destination" :title="destination">自动创建合集文件夹 · 文件名保留原始序号</p>
       <p v-else>只读取标题和时长，选好视频后再解析下载地址。</p>
     </div>
-    <button v-if="first && !adding && !processed" class="button" @click="picking=true; error=''">
+    <button v-if="waitingForRest" class="button" @click="stop">停止添加</button>
+    <button v-else-if="first && !adding && !processed" class="button" @click="picking=true; error=''">
       <ListChecks :size="17"/>选择视频
     </button>
   </div>
@@ -116,14 +119,15 @@ defineExpose({primary,label,loading,adding,stop});
         </label>
         <button class="link-button" :disabled="adding || !picked.size" @click="picked.clear()">清空已选</button>
         <div class="pages">
-          <button aria-label="上一页" class="icon-button" :disabled="current.page===1 || !!loading || adding" @click="visit(current.page-1)"><ChevronLeft :size="17"/></button>
-          <select :value="current.page" aria-label="合集页码" :disabled="!!loading || adding" @change="choosePage">
+          <button aria-label="上一页" class="icon-button" :disabled="biliHeld || current.page===1 || !!loading || adding" @click="visit(current.page-1)"><ChevronLeft :size="17"/></button>
+          <select :value="current.page" aria-label="合集页码" :disabled="biliHeld || !!loading || adding" @change="choosePage">
             <option v-for="n in pageCount" :key="n" :value="n">第 {{ n }} / {{ pageCount }} 页</option>
           </select>
-          <button aria-label="下一页" class="icon-button" :disabled="current.page===pageCount || !!loading || adding" @click="visit(current.page+1)"><ChevronRight :size="17"/></button>
+          <button aria-label="下一页" class="icon-button" :disabled="biliHeld || current.page===pageCount || !!loading || adding" @click="visit(current.page+1)"><ChevronRight :size="17"/></button>
         </div>
       </div>
-      <p v-if="error" role="alert" class="picker-alert error-text">{{ error }}</p>
+      <p v-if="biliHeld" class="picker-alert">{{ snapshot.bili_guard.blocked ? 'HTTP 412，B 站已暂停。请关闭选集，确认网站恢复后在下载页手动恢复。' : 'B 站休息中，结束后可继续翻页。' }}已选视频会保留。</p>
+      <p v-else-if="error" role="alert" class="picker-alert error-text">{{ error }}</p>
       <p v-if="missing" class="picker-alert">本页有 {{ missing }} 条视频暂时不可用。</p>
       <div ref="list" class="season-items" :aria-busy="!!loading">
         <div class="page-loading" v-if="loading"><LoaderCircle class="spin" :size="18"/>正在读取第 {{ loading }} 页…</div>
@@ -141,7 +145,7 @@ defineExpose({primary,label,loading,adding,stop});
           <p :title="destination">{{ output }} · 保留原始序号</p>
         </div>
         <button class="button" :disabled="!picked.size || adding || !!loading" @click="downloadSelected(false)"><ListPlus :size="16"/>仅加入队列</button>
-        <button class="button primary" :disabled="!picked.size || adding || !!loading" @click="downloadSelected(true)">
+        <button class="button primary" :disabled="biliHeld || !picked.size || adding || !!loading" @click="downloadSelected(true)">
           <ArrowDownToLine :size="16"/>下载所选
         </button>
       </footer>

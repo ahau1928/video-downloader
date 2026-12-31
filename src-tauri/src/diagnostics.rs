@@ -137,6 +137,8 @@ fn run(app:&AppHandle)->Result<Vec<String>,String>{
     checks.push("真实队列重名暂停、选择后缀后继续完成且不覆盖".into());
     test_lazy_collection(app, &url)?;
     checks.push("合集按需解析，独立目录保存所选原序号，保留默认目录，重复任务复用对应文件".into());
+    test_bili_hold(app, &url)?;
+    checks.push("本地模拟 412 后不重试，B 站单独暂停并持久化，其他站点继续，手动恢复与全局暂停相互独立".into());
     test_challenge_hold(app, &url)?;
     checks.push("授权自动同步仅接收匹配的验证请求、加密保存、单次恢复、拒绝重复和已取消事件".into());
     checks.push("模拟 YouTube 真人验证、暂停新请求、分享链接去重、其他站点继续下载和手动恢复".into());
@@ -166,7 +168,9 @@ fn run(app:&AppHandle)->Result<Vec<String>,String>{
     test_subtitles(app,&fixture,&output_dir)?;
     checks.push("字幕：真实 VTT 转 SRT、双语时间轴、单独下载、同名保留、失败重试与临时文件清理".into());
     updater::self_test(app)?;
-    checks.push("工具更新：使用期间不切换、空闲时激活、保留上一版清单".into());
+    checks.push("工具升级期间不切换、拒绝过期版本、恢复损坏清单、显式回滚".into());
+    app_update::diagnostics::busy_test(app)?;
+    checks.push("软件升级检查独立开关、忙碌提醒、取消延迟升级及暂停状态保护".into());
     Ok(checks)
 }
 
@@ -449,5 +453,98 @@ fn test_challenge_hold(app: &AppHandle, local_url: &str) -> Result<(), String> {
     ensure(youtube::begin_checked(app, true, true, Some(revision)).is_err(), "允许重复试探请求")?;
     youtube::finish(app, trial, &Ok(()));
     ensure(youtube::youtube_status().reason.is_none(), "成功后未解除验证状态")
+}
+
+fn test_bili_hold(app: &AppHandle, local_url: &str) -> Result<(), String> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // Only loopback is used. Count actual requests, not just the UI status.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let calls = hits.clone();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done = stop.clone();
+    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+    let server = thread::spawn(move || {
+        let start = Instant::now();
+        while !done.load(Ordering::Relaxed) && start.elapsed().as_secs() < 50 {
+            let Ok((mut socket, _)) = listener.accept() else {
+                thread::sleep(Duration::from_millis(10));
+                continue;
+            };
+            calls.fetch_add(1, Ordering::Relaxed);
+            let _ = socket.set_nonblocking(false);
+            let _ = socket.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = socket.read(&mut [0;4096]);
+            let _ = socket.write_all(b"HTTP/1.1 412 Precondition Failed\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+        }
+    });
+    let deny = |site| {
+        let url = format!("http://{addr}/denied");
+        let args = ["--disable","-fsS","--noproxy","*","--max-time","3","--",&url]
+            .into_iter().map(Into::into).collect();
+        process::run_with_input(Path::new("curl.exe"),args,Duration::from_secs(5),None,site,|_|{})
+    };
+    ensure(deny(None).is_err() && !queue::bili::blocked(app), "其他站点的 412 触发 B 站暂停")?;
+    ensure(deny(Some(app)).is_err() && queue::bili::blocked(app), "B 站 412 未触发保护")?;
+    ensure(deny(Some(app)).is_err() && hits.load(Ordering::Relaxed)==2, "412 后再次发送了请求")?;
+    let mut settings = queue::queue_snapshot(app.clone()).settings;
+    let folder = app_data_dir(app).join("bili-hold-test");
+    fs::create_dir_all(&folder).map_err(|e|e.to_string())?;
+    settings.output_dir = folder.to_string_lossy().into_owned();
+    // Even a broken scheduler could only reach the test proxy.
+    settings.network = network::ProxySettings {proxy_mode:network::Mode::Manual, proxy:addr.to_string()};
+    let add = |source: &str, settings| -> Result<String, String> {
+        let count = queue::add_tasks(app.clone(),queue::AddRequest {
+            sources:vec![source.into()],kind:"download".into(),settings, start:true, season:None,
+            titles:None,metadata:None,video_format_id:None,audio_format_id:None
+        })?;
+        ensure(count==1,"测试任务未加入")?;
+        Ok(queue::queue_snapshot(app.clone()).tasks.last().unwrap().id.clone())
+    };
+    let held = add("https://www.bilibili.com/video/BV1Demo00001", settings.clone())?;
+    settings.network.proxy_mode=network::Mode::Direct;
+    let other = add(&local_url.replace("sample.mp4","unrelated.mp4"),settings)?;
+    wait_task(app, &other, |t| t.status=="done")?;
+    let bytes=fs::read(app_data_dir(app).join("queue.json")).map_err(|e|e.to_string())?;
+    let mut persisted:queue::Snapshot=serde_json::from_slice(&bytes).map_err(|e|e.to_string())?;
+    ensure(persisted.bili_guard.blocked && !persisted.paused &&
+        persisted.tasks.iter().any(|t|t.id==held && t.status=="queued" && t.metadata.is_none()),
+        "B 站保护丢失或占用下载位置")?;
+    queue::restore(&mut persisted);
+    ensure(persisted.bili_guard.blocked && hits.load(Ordering::Relaxed)==2,"重启解除保护或重复请求")?;
+    queue::task_action(app.clone(),String::new(),"pause".into())?;
+    // Simulate the last seconds of a break. Manual recovery must not override it.
+    {
+        let q = app.state::<queue::Queue>();
+        let mut state = q.data.lock().unwrap();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        state.bili_guard.rest_until = now + 2;
+    }
+    queue::bili::resume_bili(app.clone())?;
+    ensure(!queue::bili::blocked(app) && queue::queue_snapshot(app.clone()).paused,"恢复 B 站误改全局暂停")?;
+    queue::task_action(app.clone(),String::new(),"resume_paused".into())?;
+    thread::sleep(Duration::from_millis(250));
+    ensure(hits.load(Ordering::Relaxed)==2 && queue::queue_snapshot(app.clone()).tasks.iter()
+        .any(|t|t.id==held && t.status=="queued"),"休息结束前提前调度")?;
+    // After the deadline a real yt-dlp worker sees one 412 at the loopback proxy.
+    // The triggering job itself must be resumable, not failed or cancelled.
+    let start = Instant::now();
+    loop {
+        let state=queue::queue_snapshot(app.clone());
+        let task=state.tasks.iter().find(|t|t.id==held).ok_or("B 站任务丢失")?;
+        if state.bili_guard.blocked && task.status=="queued" {break;}
+        if start.elapsed()>Duration::from_secs(18) || matches!(task.status.as_str(),"error"|"cancelled") {
+            return Err(format!("休息结束或 412 处理失败：{}，{}，请求次数 {}",task.status,task.error,hits.load(Ordering::Relaxed)));
+        }
+        thread::sleep(Duration::from_millis(60));
+    }
+    thread::sleep(Duration::from_millis(1150));
+    ensure(hits.load(Ordering::Relaxed)==3 && queue::bili::blocked(app),"触发 412 的下载自动重试")?;
+    queue::task_action(app.clone(),held,"cancel".into())?;
+    queue::bili::resume_bili(app.clone())?;
+    stop.store(true,Ordering::Relaxed);
+    let _ = server.join();
+    Ok(())
 }
 

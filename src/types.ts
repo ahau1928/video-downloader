@@ -40,7 +40,11 @@ export interface Settings {
   quality_mode: string;
   keep_source: boolean;
   concurrency: number;
+  bili_batch_size: number;
+  bili_rest_minutes: number;
+  bili_concurrency: number;
   auto_update: boolean;
+  auto_app_update: boolean;
   auto_open_youtube: boolean;
   download_after_verification: boolean;
   batch_output_dir: string;
@@ -79,6 +83,7 @@ export interface Task {
   conflict_action?: string;
 }
 export interface Snapshot {
+  bili_guard: {blocked: boolean; rest_until: number; completed: number; today: number};
   tasks: Task[];
   settings: Settings;
   paused: boolean;
@@ -88,6 +93,8 @@ export interface ToolStatus {
   available: boolean;
   version: string | null;
   message: string | null;
+  source: string;
+  bundled_version: string | null;
 }
 export interface Environment {
   yt_dlp: ToolStatus;

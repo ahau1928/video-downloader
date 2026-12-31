@@ -106,7 +106,8 @@ pub fn invalidate(data: &Arc<[u8]>) {
     ENTRIES.lock().unwrap().retain(|e| !Arc::ptr_eq(&e.bytes, data));
 }
 
-pub fn needs_refresh(error: &str) -> bool {
+pub fn needs_refresh(url: &str, error: &str) -> bool {
+    if crate::is_bilibili(url) && crate::is_bili_412(error) { return false; }
     if crate::youtube::reason(error).is_some() { return false; }
     let error = error.to_ascii_lowercase();
     ["http error 400", "http error 401", "http error 403", "http error 404",
